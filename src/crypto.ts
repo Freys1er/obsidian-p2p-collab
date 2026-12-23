@@ -10,13 +10,12 @@ export function uint8ToBase64(bytes: Uint8Array): string {
 }
 
 export function base64ToUint8(b64: string): Uint8Array {
-  // Tolerate whitespace, missing padding, and base64url chars (common when pasting)
-  let clean = b64.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  clean = clean.replace(/=+$/g, "");
+  let clean = b64
+    .replace(/\s+/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .replace(/=+$/, "");
   const mod = clean.length % 4;
-  if (mod === 1) {
-    throw new Error("Invalid base64 string");
-  }
   if (mod === 2) clean += "==";
   else if (mod === 3) clean += "=";
   const binary = atob(clean);
@@ -33,7 +32,7 @@ export function encodeKeyBundle(bundle: UserKeyBundle): string {
 }
 
 export function decodeKeyBundle(raw: string): UserKeyBundle {
-  const clean = raw.replace(/\s+/g, "").replace(/^p2p-key:/, "");
+  const clean = raw.replace(/\s+/g, "").replace(/^p2p-key:/i, "");
   const json = new TextDecoder().decode(base64ToUint8(clean));
   const parsed = JSON.parse(json) as UserKeyBundle;
   if (!parsed.pubKeyId || !parsed.signingPublicJwk || !parsed.ecdhPublicJwk) {
@@ -48,7 +47,7 @@ export function encodeShareLink(payload: ShareLinkPayload): string {
 }
 
 export function decodeShareLink(raw: string): ShareLinkPayload {
-  const clean = raw.replace(/\s+/g, "").replace(/^p2p-share:/, "");
+  const clean = raw.replace(/\s+/g, "").replace(/^p2p-share:/i, "");
   const json = new TextDecoder().decode(base64ToUint8(clean));
   const parsed = JSON.parse(json) as ShareLinkPayload;
   if (!parsed.shareId || !parsed.ownerPubKeyId || !parsed.ownerSigningJwk) {

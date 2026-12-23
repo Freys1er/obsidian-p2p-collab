@@ -25,7 +25,6 @@ export default class P2PCollabPlugin extends Plugin {
   private sessions = new Map<string, ShareSession>();
   private transfers = new Map<string, TransferItem>();
   private boundViews = new WeakMap<EditorView, { key: string; filePath: string }>();
-  private boundPaths = new Set<string>();
   private inbox: InboxManager | null = null;
   private statusEl: HTMLElement | null = null;
   private renderTimer: number | null = null;
@@ -44,7 +43,6 @@ export default class P2PCollabPlugin extends Plugin {
     this.registerView(VIEW_TYPE_P2P_SHARES, (leaf) => new SharesSidebarView(leaf, this));
     this.addSettingTab(new P2PSettingsTab(this.app, this));
 
-    // Detach yCollab BEFORE Obsidian clears or swaps a reused MarkdownView EditorView
     this.patchMarkdownViewSwitchSafety();
 
     this.addRibbonIcon("users", "Open P2P Shares", () => void this.activateSidebar());
@@ -133,16 +131,15 @@ export default class P2PCollabPlugin extends Plugin {
     );
 
     this.app.workspace.onLayoutReady(() => {
-      this.inbox?.start();
-      for (const cfg of this.settings.shares) {
-        void this.startSession(cfg);
-      }
-      const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES);
-      if (existing.length === 0 && Platform.isMobile) {
+      if (Platform.isMobile && this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES).length === 0) {
         const leaf = this.app.workspace.getLeftLeaf(false);
         if (leaf) {
           void leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: false });
         }
+      }
+      this.inbox?.start();
+      for (const cfg of this.settings.shares) {
+        void this.startSession(cfg);
       }
       void this.rebindAllEditors();
     });
@@ -154,6 +151,11 @@ export default class P2PCollabPlugin extends Plugin {
     this.inbox = null;
     for (const s of this.sessions.values()) s.destroy();
     this.sessions.clear();
+  }
+
+  public openSidebarFromSettings() {
+    (this.app as unknown as { setting?: { close?: () => void } }).setting?.close?.();
+    void this.activateSidebar();
   }
 
   private patchMarkdownViewSwitchSafety() {
@@ -191,6 +193,7 @@ export default class P2PCollabPlugin extends Plugin {
       this.boundViews.delete(cm);
       this.dispatchCollab(cm, []);
     }
+    this.updateReadOnlyBanner(view, false);
   }
 
   public getSessions(): ShareSession[] {
@@ -367,6 +370,19 @@ export default class P2PCollabPlugin extends Plugin {
     void this.rebindAllEditors();
   }
 
+  private isLiveMarkdownEditorOpen(vaultPath: string): boolean {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file?.path === vaultPath) {
+        const cm = (view.editor as unknown as { cm?: EditorView })?.cm;
+        if (cm && this.boundViews.has(cm)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private async startSession(cfg: ShareConfig) {
     if (!this.settings.identity || this.sessions.has(cfg.shareId)) return;
     const session = new ShareSession(
@@ -383,13 +399,7 @@ export default class P2PCollabPlugin extends Plugin {
         this.transfers.set(item.id, item);
         this.scheduleSidebarRefresh();
       },
-      (vaultPath) =>
-        this.app.workspace.getLeavesOfType("markdown").some((leaf) => {
-          const view = leaf.view;
-          if (!(view instanceof MarkdownView) || view.file?.path !== vaultPath) return false;
-          const cm = (view.editor as unknown as { cm?: EditorView })?.cm;
-          return !!cm && this.boundViews.has(cm);
-        })
+      (vaultPath) => this.isLiveMarkdownEditorOpen(vaultPath)
     );
     this.sessions.set(cfg.shareId, session);
     await session.start();
@@ -403,8 +413,22 @@ export default class P2PCollabPlugin extends Plugin {
     }
   }
 
+  private updateReadOnlyBanner(view: MarkdownView, showReadOnly: boolean) {
+    const existing = view.containerEl.querySelector(".p2p-readonly-banner");
+    if (!showReadOnly) {
+      existing?.remove();
+      return;
+    }
+    if (existing) return;
+    const content = view.containerEl.querySelector(".view-content");
+    if (!content) return;
+    const banner = document.createElement("div");
+    banner.className = "p2p-readonly-banner";
+    banner.textContent = "Read-Only Share — local edits stay private and will not sync";
+    content.prepend(banner);
+  }
+
   private async rebindAllEditors() {
-    const newBoundPaths = new Set<string>();
     const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
     let activeStatus = `P2P: ${this.sessions.size} share(s)`;
 
@@ -422,12 +446,10 @@ export default class P2PCollabPlugin extends Plugin {
 
         matched = true;
         const boundFilePath = view.file.path;
-        newBoundPaths.add(boundFilePath);
-        const key = `${session.config.shareId}:${boundFilePath}:${binding.role}`;
+        const key = `${session.config.shareId}:${boundFilePath}:${binding.canWrite}:${binding.roleLabel}`;
         const prev = this.boundViews.get(cm);
 
         if (prev?.key !== key) {
-          // Always detach any previous yCollab BEFORE resetting editor text
           if (prev) {
             this.boundViews.delete(cm);
             this.dispatchCollab(cm, []);
@@ -456,23 +478,27 @@ export default class P2PCollabPlugin extends Plugin {
           this.dispatchCollab(cm, ext);
         }
 
+        this.updateReadOnlyBanner(view, !binding.canWrite);
+
         if (view === activeView) {
-          if (binding.role === "reader") {
+          if (!binding.canWrite) {
             activeStatus = `P2P: Read-Only · live cursors on (${session.getPeerCount()} live)`;
           } else {
-            activeStatus = `P2P: ${binding.role ?? "syncing"} · live cursors on (${session.getPeerCount()} live)`;
+            activeStatus = `P2P: ${binding.roleLabel} · live cursors on (${session.getPeerCount()} live)`;
           }
         }
         break;
       }
 
-      if (!matched && this.boundViews.has(cm)) {
-        this.boundViews.delete(cm);
-        this.dispatchCollab(cm, []);
+      if (!matched) {
+        if (this.boundViews.has(cm)) {
+          this.boundViews.delete(cm);
+          this.dispatchCollab(cm, []);
+        }
+        this.updateReadOnlyBanner(view, false);
       }
     }
 
-    this.boundPaths = newBoundPaths;
     this.statusEl?.setText(activeStatus);
   }
 
@@ -489,11 +515,6 @@ export default class P2PCollabPlugin extends Plugin {
       await leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: true });
       this.app.workspace.revealLeaf(leaf);
     }
-  }
-
-  public openSidebarFromSettings() {
-    (this.app as unknown as { setting?: { close?: () => void } }).setting?.close?.();
-    void this.activateSidebar();
   }
 
   private scheduleSidebarRefresh() {

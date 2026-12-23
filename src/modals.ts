@@ -1,8 +1,29 @@
 import { App, Modal, Notice, Setting, TAbstractFile, TFile, TFolder } from "obsidian";
 import { decodeKeyBundle } from "./crypto";
+import type { MemberState } from "./ledger";
 import type P2PCollabPlugin from "./main";
 import type { ShareSession } from "./share-session";
-import type { Role, ShareType } from "./types";
+import type { ShareType } from "./types";
+
+export class KeyDisplayModal extends Modal {
+  constructor(app: App, private keyText: string) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Your Public Key" });
+    contentEl.createEl("p", {
+      text: "Select and copy the full p2p-key string below:",
+      cls: "p2p-muted",
+    });
+    const box = contentEl.createEl("textarea", { cls: "p2p-invite-box" });
+    box.value = this.keyText;
+    box.rows = 6;
+    box.readOnly = true;
+    box.onclick = () => box.select();
+  }
+}
 
 export class CreateShareModal extends Modal {
   private path = "";
@@ -91,7 +112,7 @@ export class ContactsModal extends Modal {
 
     new Setting(contentEl)
       .setName("Paste Friend's Public Key")
-      .setDesc("Ask them to click 'Copy Key' in their P2P Shares sidebar.")
+      .setDesc("Ask them to click 'Copy Key' in their P2P Shares panel.")
       .addTextArea((t) =>
         t
           .setPlaceholder("p2p-key:...")
@@ -188,8 +209,10 @@ export class ManageShareModal extends Modal {
   private selectedContactId = "";
   private pastedKey = "";
   private customNickname = "";
-  private selectedRole: Role = "editor";
+  private grantWrite = true;
+  private grantShare = false;
   private saveToContacts = true;
+  private collapsed = new Set<string>();
 
   constructor(app: App, private plugin: P2PCollabPlugin, private session: ShareSession) {
     super(app);
@@ -205,28 +228,27 @@ export class ManageShareModal extends Modal {
 
     contentEl.createEl("h3", { text: `Manage "${this.session.config.name}"` });
     contentEl.createEl("p", {
-      text: `Path: ${this.session.config.localPath || "(Unmounted)"} · Peers live: ${this.session.getPeerCount()}`,
+      text: `Path: ${this.session.config.localPath || "(Unmounted)"} · Peers live: ${this.session.getPeerCount()} · Your role: ${this.session.getMyRoleLabel()}`,
       cls: "p2p-muted",
     });
 
-    const isOwner = this.session.getMyRole() === "owner";
+    const myPerms = this.session.getMyPermissions();
+    const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
 
-    if (isOwner) {
-      contentEl.createEl("h4", { text: "Add Member by Public Key" });
+    if (myPerms.canShare) {
+      contentEl.createEl("h4", { text: "Add Member Under You" });
 
       const contacts = this.plugin.settings.contacts;
       if (contacts.length > 0) {
-        new Setting(contentEl)
-          .setName("Pick Saved Contact")
-          .addDropdown((d) => {
-            d.addOption("", "-- Or paste key below --");
-            for (const c of contacts) {
-              d.addOption(c.pubKeyId, `${c.name} (${c.pubKeyId.slice(0, 8)})`);
-            }
-            d.setValue(this.selectedContactId).onChange((v) => {
-              this.selectedContactId = v;
-            });
+        new Setting(contentEl).setName("Pick Saved Contact").addDropdown((d) => {
+          d.addOption("", "-- Or paste key below --");
+          for (const c of contacts) {
+            d.addOption(c.pubKeyId, `${c.name} (${c.pubKeyId.slice(0, 8)})`);
+          }
+          d.setValue(this.selectedContactId).onChange((v) => {
+            this.selectedContactId = v;
           });
+        });
       }
 
       new Setting(contentEl)
@@ -248,15 +270,23 @@ export class ManageShareModal extends Modal {
             .onChange((v) => (this.customNickname = v.trim()))
         );
 
+      if (!myPerms.canWrite) this.grantWrite = false;
       new Setting(contentEl)
-        .setName("Permission Role")
-        .addDropdown((d) =>
-          d
-            .addOption("editor", "Editor (Read & Push)")
-            .addOption("reader", "Reader (Local edits won't push)")
-            .setValue(this.selectedRole)
-            .onChange((v) => (this.selectedRole = v as Role))
-        );
+        .setName("Can Write (Push Edits)")
+        .setDesc("Off = Read-Only (local edits stay private).")
+        .addToggle((t) => {
+          t.setValue(this.grantWrite && myPerms.canWrite);
+          t.setDisabled(!myPerms.canWrite);
+          t.onChange((v) => (this.grantWrite = v));
+        });
+
+      new Setting(contentEl)
+        .setName("Manager (Can Share & Manage Sub-Peers)")
+        .setDesc("Allows them to add and manage peers under themselves.")
+        .addToggle((t) => {
+          t.setValue(this.grantShare);
+          t.onChange((v) => (this.grantShare = v));
+        });
 
       new Setting(contentEl)
         .setName("Save new key to Contacts")
@@ -286,9 +316,14 @@ export class ManageShareModal extends Modal {
                     await this.plugin.saveContact(bundle, this.customNickname);
                   }
                 }
-                await this.session.addMemberByKey(bundle, this.selectedRole, this.customNickname);
+                await this.session.addMemberByKey(
+                  bundle,
+                  this.grantWrite && myPerms.canWrite,
+                  this.grantShare,
+                  this.customNickname
+                );
                 await this.plugin.queueOfferForPeer(this.session, bundle);
-                new Notice(`Added ${this.customNickname || bundle.name} (${this.selectedRole}) and sent share.`);
+                new Notice(`Added ${this.customNickname || bundle.name} and sent share.`);
                 this.selectedContactId = "";
                 this.pastedKey = "";
                 this.customNickname = "";
@@ -300,33 +335,105 @@ export class ManageShareModal extends Modal {
         );
     }
 
-    contentEl.createEl("h4", { text: "Members (Signed Ledger)" });
-    for (const m of this.session.ledger.getMembers()) {
-      const row = contentEl.createDiv({ cls: "p2p-member-row" });
-      const info = row.createDiv();
-      const localAlias = this.plugin.settings.contacts.find((c) => c.pubKeyId === m.pubKeyId)?.name;
-      info.createDiv({ text: `${localAlias || m.name || "Peer"} (${m.pubKeyId.slice(0, 10)}...)` });
-      info.createDiv({
-        text: m.revoked ? "REVOKED" : `Role: ${m.role.toUpperCase()}`,
-        cls: "p2p-muted",
+    contentEl.createEl("h4", { text: "Permission Hierarchy" });
+    const treeEl = contentEl.createDiv({ cls: "p2p-tree" });
+    const roots = this.session.ledger.getChildren(null);
+    if (roots.length === 0) {
+      treeEl.createDiv({ text: "Waiting for ledger sync...", cls: "p2p-muted" });
+      return;
+    }
+    for (const root of roots) {
+      this.renderTreeNode(treeEl, root, 0, myPubKeyId);
+    }
+  }
+
+  private renderTreeNode(
+    container: HTMLElement,
+    member: MemberState,
+    depth: number,
+    myPubKeyId: string
+  ) {
+    const children = this.session.ledger.getChildren(member.pubKeyId);
+    const hasChildren = children.length > 0;
+    const isCollapsed = this.collapsed.has(member.pubKeyId);
+    const perms = this.session.ledger.getEffectivePermissions(member.pubKeyId);
+    const myPerms = this.session.getMyPermissions();
+    const canManage = this.session.ledger.canManage(myPubKeyId, member.pubKeyId);
+
+    const row = container.createDiv({ cls: "p2p-tree-row" });
+    row.style.marginLeft = `${depth * 16}px`;
+
+    const left = row.createDiv({ cls: "p2p-tree-left" });
+    if (hasChildren) {
+      const toggle = left.createEl("button", {
+        text: isCollapsed ? ">" : "v",
+        cls: "p2p-tree-toggle",
       });
+      toggle.onclick = () => {
+        if (isCollapsed) this.collapsed.delete(member.pubKeyId);
+        else this.collapsed.add(member.pubKeyId);
+        this.render();
+      };
+    } else {
+      left.createSpan({ text: "-", cls: "p2p-tree-leaf" });
+    }
 
-      if (isOwner && !m.revoked && m.role !== "owner") {
-        const controls = row.createDiv({ cls: "p2p-actions-row" });
-        const toggleBtn = controls.createEl("button", {
-          text: m.role === "editor" ? "Make Reader" : "Make Editor",
+    const localAlias = this.plugin.settings.contacts.find((c) => c.pubKeyId === member.pubKeyId)?.name;
+    const info = left.createDiv();
+    info.createDiv({
+      text: `${localAlias || member.name || "Peer"} (${member.pubKeyId.slice(0, 8)})`,
+      cls: perms.canRead ? "" : "p2p-muted",
+    });
+    info.createDiv({
+      text: this.session.ledger.formatRoleLabel(member.pubKeyId),
+      cls: "p2p-muted",
+    });
+
+    if (canManage && perms.canRead) {
+      const controls = row.createDiv({ cls: "p2p-actions-row" });
+
+      if (myPerms.canWrite) {
+        const writeBtn = controls.createEl("button", {
+          text: member.canWrite ? "Write: On" : "Write: Off",
+          cls: "p2p-btn-subtle",
         });
-        toggleBtn.onclick = async () => {
-          await this.session.changeMemberRole(m.pubKeyId, m.role === "editor" ? "reader" : "editor");
+        writeBtn.onclick = async () => {
+          await this.session.changeMemberPermissions(
+            member.pubKeyId,
+            !member.canWrite,
+            member.canShare
+          );
           this.render();
         };
+      }
 
-        const revokeBtn = controls.createEl("button", { text: "Revoke" });
-        revokeBtn.onclick = async () => {
-          await this.session.revokeMember(m.pubKeyId);
-          await this.plugin.cancelOffersForPeer(this.session.config.shareId, m.pubKeyId);
-          this.render();
-        };
+      const mgrBtn = controls.createEl("button", {
+        text: member.canShare ? "Mgr: On" : "Mgr: Off",
+        cls: "p2p-btn-subtle",
+      });
+      mgrBtn.onclick = async () => {
+        await this.session.changeMemberPermissions(
+          member.pubKeyId,
+          member.canWrite,
+          !member.canShare
+        );
+        this.render();
+      };
+
+      const revokeBtn = controls.createEl("button", {
+        text: "Revoke",
+        cls: "p2p-btn-danger",
+      });
+      revokeBtn.onclick = async () => {
+        await this.session.revokeMember(member.pubKeyId);
+        await this.plugin.cancelOffersForPeer(this.session.config.shareId, member.pubKeyId);
+        this.render();
+      };
+    }
+
+    if (hasChildren && !isCollapsed) {
+      for (const child of children) {
+        this.renderTreeNode(container, child, depth + 1, myPubKeyId);
       }
     }
   }

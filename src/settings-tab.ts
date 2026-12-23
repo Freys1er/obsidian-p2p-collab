@@ -1,44 +1,35 @@
-import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type P2PCollabPlugin from "./main";
-import { ContactsModal, ManageShareModal } from "./modals";
+import { ContactsModal, CreateShareModal, KeyDisplayModal, ManageShareModal } from "./modals";
 
 export class P2PSettingsTab extends PluginSettingTab {
+  private mountInputs = new Map<string, string>();
+
   constructor(app: App, private plugin: P2PCollabPlugin) {
     super(app, plugin);
-  }
-
-  private showCopyFallback(title: string, value: string) {
-    const modal = new Modal(this.app);
-    modal.onOpen = () => {
-      const { contentEl } = modal;
-      contentEl.empty();
-      contentEl.createEl("h3", { text: title });
-      contentEl.createEl("p", { text: "Clipboard access failed. Select and copy the text below manually:" });
-      const ta = contentEl.createEl("textarea");
-      ta.value = value;
-      ta.readOnly = true;
-      ta.style.width = "100%";
-      ta.style.minHeight = "140px";
-      ta.style.marginTop = "8px";
-      ta.focus();
-      ta.select();
-    };
-    modal.open();
   }
 
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "P2P Collab Settings" });
+    containerEl.createEl("h2", { text: "P2P Collab" });
 
     new Setting(containerEl)
-      .setName("Open P2P Shares Panel")
-      .setDesc("Open the shares panel (on mobile it opens in the left side menu, next to Files).")
+      .setName("P2P Shares Panel")
+      .setDesc("Open the sidebar panel (located in the left drawer on mobile).")
       .addButton((b) =>
         b
-          .setButtonText("Open Shares Panel")
+          .setButtonText("Open P2P Shares Panel")
           .setCta()
           .onClick(() => this.plugin.openSidebarFromSettings())
+      )
+      .addButton((b) =>
+        b.setButtonText("+ New Share").onClick(() => {
+          new CreateShareModal(this.app, null, async (name, type, localPath) => {
+            await this.plugin.createShare(name, type, localPath);
+            this.display();
+          }).open();
+        })
       );
 
     new Setting(containerEl)
@@ -61,7 +52,7 @@ export class P2PSettingsTab extends PluginSettingTab {
             await navigator.clipboard.writeText(key);
             new Notice("Copied p2p-key:... to clipboard!");
           } catch {
-            this.showCopyFallback("Your Public Key", key);
+            new KeyDisplayModal(this.app, key).open();
           }
         })
       );
@@ -75,6 +66,68 @@ export class P2PSettingsTab extends PluginSettingTab {
         })
       );
 
+    // Incoming Shares directly accessible in Settings (handy on Mobile!)
+    const incoming = this.plugin.settings.incomingShares;
+    if (incoming.length > 0) {
+      containerEl.createEl("h3", { text: "Incoming Shares" });
+      for (const item of incoming) {
+        const defaultPath =
+          this.mountInputs.get(item.payload.shareId) ??
+          (item.payload.type === "folder"
+            ? `Shared/${item.payload.name}`
+            : `Shared/${item.payload.name}.md`);
+
+        new Setting(containerEl)
+          .setName(`${item.payload.name} (from ${item.fromName})`)
+          .setDesc(`Type: ${item.payload.type}. Choose vault path to mount into:`)
+          .addText((t) =>
+            t.setValue(defaultPath).onChange((v) => {
+              this.mountInputs.set(item.payload.shareId, v.trim());
+            })
+          )
+          .addButton((b) =>
+            b
+              .setButtonText("Accept")
+              .setCta()
+              .onClick(async () => {
+                const mount = this.mountInputs.get(item.payload.shareId) || defaultPath;
+                this.mountInputs.delete(item.payload.shareId);
+                await this.plugin.acceptIncomingShare(item.payload.shareId, mount);
+                this.display();
+              })
+          )
+          .addButton((b) =>
+            b.setButtonText("Decline").onClick(async () => {
+              await this.plugin.declineIncomingShare(item.payload.shareId);
+              this.display();
+            })
+          );
+      }
+    }
+
+    // Active Shares directly accessible in Settings
+    const sessions = this.plugin.getSessions();
+    if (sessions.length > 0) {
+      containerEl.createEl("h3", { text: "Active Shares" });
+      for (const s of sessions) {
+        const perms = s.getMyPermissions();
+        new Setting(containerEl)
+          .setName(`${s.config.name} (${s.getMyRoleLabel()})`)
+          .setDesc(`Path: ${s.config.localPath} · ${s.getPeerCount()} peer(s) live`)
+          .addButton((b) =>
+            b.setButtonText(perms.canShare ? "Manage" : "Members").onClick(() => {
+              new ManageShareModal(this.app, this.plugin, s).open();
+            })
+          )
+          .addButton((b) =>
+            b.setButtonText(perms.isOwner ? "Delete" : "Leave").onClick(async () => {
+              await this.plugin.removeShare(s.config.shareId);
+              this.display();
+            })
+          );
+      }
+    }
+
     new Setting(containerEl)
       .setName("Signaling Server URL")
       .setDesc("WebSocket URL of your Cloudflare Durable Object signaling relay.")
@@ -84,85 +137,5 @@ export class P2PSettingsTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
-
-    this.renderIncomingShares(containerEl);
-    this.renderActiveShares(containerEl);
-  }
-
-  private renderIncomingShares(containerEl: HTMLElement) {
-    containerEl.createEl("h3", { text: "Incoming Shares" });
-    const incoming = this.plugin.settings.incomingShares;
-    if (incoming.length === 0) {
-      containerEl.createEl("p", { text: "No incoming shares right now." });
-      return;
-    }
-
-    for (const item of incoming) {
-      const defaultPath = `Shared/${item.payload.name}`;
-      let mountPath = defaultPath;
-
-      const setting = new Setting(containerEl)
-        .setName(item.payload.name)
-        .setDesc(`From ${item.fromName} · ${item.payload.type === "folder" ? "Folder" : "File"}`)
-        .addText((t) =>
-          t.setPlaceholder(defaultPath).setValue(defaultPath).onChange((v) => {
-            mountPath = v.trim() || defaultPath;
-          })
-        );
-
-      setting.addButton((b) =>
-        b
-          .setButtonText("Accept")
-          .setCta()
-          .onClick(async () => {
-            await this.plugin.acceptIncomingShare(item.payload.shareId, mountPath);
-            this.display();
-          })
-      );
-      setting.addButton((b) =>
-        b.setButtonText("Decline").onClick(async () => {
-          await this.plugin.declineIncomingShare(item.payload.shareId);
-          this.display();
-        })
-      );
-    }
-  }
-
-  private renderActiveShares(containerEl: HTMLElement) {
-    containerEl.createEl("h3", { text: "Active Shares" });
-    const sessions = this.plugin.getSessions();
-    if (sessions.length === 0) {
-      containerEl.createEl("p", { text: "No active shares." });
-      return;
-    }
-
-    const myPubKey = this.plugin.settings.identity?.pubKeyId;
-    for (const session of sessions) {
-      const owned = session.config.ownerPubKeyId === myPubKey;
-      const peerCount = session.getPeerCount();
-      const setting = new Setting(containerEl)
-        .setName(session.config.name)
-        .setDesc(
-          `${owned ? "Owned" : "Joined"} · ${session.config.type} · ${session.config.localPath} · ${peerCount} peer${peerCount === 1 ? "" : "s"}`
-        );
-
-      setting.addButton((b) =>
-        b.setButtonText(owned ? "Manage" : "Members").onClick(() => {
-          new ManageShareModal(this.app, this.plugin, session).open();
-        })
-      );
-
-      setting.addButton((b) =>
-        b
-          .setButtonText(owned ? "Delete" : "Leave")
-          .setWarning()
-          .onClick(async () => {
-            const ok = confirm(`${owned ? "Delete" : "Leave"} share "${session.config.name}"?`);
-            if (!ok) return;
-            await this.plugin.removeShare(session.config.shareId);
-            this.display();
-          })
-      );
-    }
   }
 }

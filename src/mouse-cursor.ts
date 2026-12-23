@@ -5,6 +5,31 @@ type MouseState =
   | { mode: "pos"; pos: number; dx: number; dy: number }
   | { mode: "rel"; rx: number; ry: number };
 
+function createCursorElement(): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "p2p-mouse-cursor";
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 16 16");
+
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("fill", "currentColor");
+  path.setAttribute("stroke", "#000");
+  path.setAttribute("stroke-opacity", "0.35");
+  path.setAttribute("stroke-width", "0.8");
+  path.setAttribute("d", "M1 1l5 13 2-5 5-2z");
+  svg.appendChild(path);
+
+  const label = document.createElement("span");
+  label.className = "p2p-mouse-label";
+
+  el.appendChild(svg);
+  el.appendChild(label);
+  return el;
+}
+
 export function liveMouseExtension(awareness: Awareness) {
   return ViewPlugin.fromClass(
     class {
@@ -87,28 +112,7 @@ export function liveMouseExtension(awareness: Awareness) {
           activeIds.add(clientId);
           let el = this.cursors.get(clientId);
           if (!el) {
-            el = document.createElement("div");
-            el.className = "p2p-mouse-cursor";
-
-            const svgNS = "http://www.w3.org/2000/svg";
-            const svg = document.createElementNS(svgNS, "svg");
-            svg.setAttribute("width", "16");
-            svg.setAttribute("height", "16");
-            svg.setAttribute("viewBox", "0 0 16 16");
-
-            const path = document.createElementNS(svgNS, "path");
-            path.setAttribute("fill", "currentColor");
-            path.setAttribute("stroke", "#000");
-            path.setAttribute("stroke-opacity", "0.35");
-            path.setAttribute("stroke-width", "0.8");
-            path.setAttribute("d", "M1 1l5 13 2-5 5-2z");
-            svg.appendChild(path);
-
-            const label = document.createElement("span");
-            label.className = "p2p-mouse-label";
-
-            el.appendChild(svg);
-            el.appendChild(label);
+            el = createCursorElement();
             this.overlay.appendChild(el);
             this.cursors.set(clientId, el);
           }

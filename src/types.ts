@@ -31,8 +31,16 @@ export interface WrappedCek {
   senderEcdhJwk: JsonWebKey;
 }
 
+export interface EffectivePermissions {
+  canRead: boolean;
+  canWrite: boolean;
+  canShare: boolean;
+  isOwner: boolean;
+}
+
 export type LedgerOp =
   | {
+      opId?: string;
       seq: number;
       op: "init";
       pubKeyId: string;
@@ -43,13 +51,17 @@ export type LedgerOp =
       sig: string;
     }
   | {
+      opId?: string;
       seq: number;
       op: "grant";
       targetPubKeyId: string;
       targetSigningJwk: JsonWebKey;
       targetEcdhJwk: JsonWebKey;
       targetName: string;
-      role: Role;
+      parentPubKeyId?: string | null;
+      canWrite?: boolean;
+      canShare?: boolean;
+      role?: Role;
       epoch: number;
       wrappedCek: WrappedCek;
       ts: number;
@@ -57,6 +69,7 @@ export type LedgerOp =
       sig: string;
     }
   | {
+      opId?: string;
       seq: number;
       op: "wrap_key";
       targetPubKeyId: string;
@@ -67,6 +80,7 @@ export type LedgerOp =
       sig: string;
     }
   | {
+      opId?: string;
       seq: number;
       op: "revoke";
       targetPubKeyId: string;

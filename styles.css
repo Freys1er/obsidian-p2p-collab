@@ -273,3 +273,51 @@
   border: 1px solid var(--background-modifier-border);
   background: var(--background-primary);
 }
+
+.p2p-readonly-banner {
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-warning, #d4a017);
+  background: rgba(241, 196, 15, 0.1);
+  border-bottom: 1px solid rgba(241, 196, 15, 0.25);
+  text-align: center;
+}
+
+.p2p-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.p2p-tree-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  border-radius: 4px;
+}
+
+.p2p-tree-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.p2p-tree-toggle {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font-family: var(--font-monospace);
+  font-size: 11px;
+}
+
+.p2p-tree-leaf {
+  width: 22px;
+  text-align: center;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+}

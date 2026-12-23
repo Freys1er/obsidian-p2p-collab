@@ -1,6 +1,6 @@
-import { ItemView, Modal, Notice, TFile, WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import type P2PCollabPlugin from "./main";
-import { ContactsModal, CreateShareModal, ManageShareModal } from "./modals";
+import { ContactsModal, CreateShareModal, KeyDisplayModal, ManageShareModal } from "./modals";
 import type { IncomingShare, TransferItem } from "./types";
 
 export const VIEW_TYPE_P2P_SHARES = "p2p-collab-shares";
@@ -43,7 +43,6 @@ export class SharesSidebarView extends ItemView {
 
     const { settings } = this.plugin;
 
-    // Identity header
     const header = container.createDiv({ cls: "p2p-header" });
     const idRow = header.createDiv({ cls: "p2p-header-top" });
     idRow.createSpan({
@@ -64,7 +63,7 @@ export class SharesSidebarView extends ItemView {
         await navigator.clipboard.writeText(keyStr);
         new Notice("Copied your public key.");
       } catch {
-        this.showCopyFallback("Your Public Key", keyStr);
+        new KeyDisplayModal(this.app, keyStr).open();
       }
     };
 
@@ -74,7 +73,6 @@ export class SharesSidebarView extends ItemView {
     });
     contactsBtn.onclick = () => new ContactsModal(this.app, this.plugin).open();
 
-    // Primary action
     const actions = container.createDiv({ cls: "p2p-primary-actions" });
     const shareBtn = actions.createEl("button", {
       text: "+ New Share",
@@ -86,7 +84,6 @@ export class SharesSidebarView extends ItemView {
       ).open();
     };
 
-    // Incoming shares pushed directly by owners
     if (settings.incomingShares.length > 0) {
       this.renderIncoming(container, settings.incomingShares);
     }
@@ -99,25 +96,6 @@ export class SharesSidebarView extends ItemView {
     this.renderSection(container, "Owned", owned, true);
     this.renderSection(container, "Joined", joined, false);
     this.renderTransfers(container, this.plugin.getTransfers());
-  }
-
-  private showCopyFallback(title: string, value: string) {
-    const modal = new Modal(this.app);
-    modal.onOpen = () => {
-      const { contentEl } = modal;
-      contentEl.empty();
-      contentEl.createEl("h3", { text: title });
-      contentEl.createEl("p", { text: "Clipboard access failed. Select and copy the text below manually:" });
-      const ta = contentEl.createEl("textarea");
-      ta.value = value;
-      ta.readOnly = true;
-      ta.style.width = "100%";
-      ta.style.minHeight = "140px";
-      ta.style.marginTop = "8px";
-      ta.focus();
-      ta.select();
-    };
-    modal.open();
   }
 
   private renderIncoming(container: HTMLElement, incoming: IncomingShare[]) {
@@ -205,8 +183,12 @@ export class SharesSidebarView extends ItemView {
     };
 
     const badges = top.createDiv({ cls: "p2p-badges" });
-    const role = session.getMyRole() ?? (isOwner ? "owner" : "reader");
-    badges.createSpan({ text: role, cls: `p2p-badge p2p-badge-${role}` });
+    const perms = session.getMyPermissions();
+    const roleClass = perms.isOwner ? "owner" : perms.canWrite ? "editor" : "reader";
+    badges.createSpan({
+      text: session.getMyRoleLabel(),
+      cls: `p2p-badge p2p-badge-${roleClass}`,
+    });
 
     const peers = session.getPeerCount();
     const meta = row.createDiv({ cls: "p2p-share-meta" });
@@ -216,7 +198,7 @@ export class SharesSidebarView extends ItemView {
 
     const controls = row.createDiv({ cls: "p2p-row-actions" });
     const manageBtn = controls.createEl("button", {
-      text: isOwner ? "Manage" : "Members",
+      text: perms.canShare ? "Manage" : "Members",
       cls: "p2p-btn-subtle",
     });
     manageBtn.onclick = () => new ManageShareModal(this.app, this.plugin, session).open();

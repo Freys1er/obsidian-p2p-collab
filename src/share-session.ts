@@ -17,8 +17,8 @@ import {
 } from "./crypto";
 import { PermissionLedger, signLedgerOp } from "./ledger";
 import type {
+  EffectivePermissions,
   LedgerOp,
-  Role,
   ShareConfig,
   StoredIdentity,
   TransferItem,
@@ -51,6 +51,35 @@ function fileNameFromRel(relPath: string, fallback: string): string {
   return parts[parts.length - 1] || fallback;
 }
 
+function applyMinimalDiffToYText(ytext: Y.Text, newText: string) {
+  const oldText = ytext.toString();
+  if (oldText === newText) return;
+
+  let start = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (start < minLen && oldText.charCodeAt(start) === newText.charCodeAt(start)) {
+    start++;
+  }
+
+  let oldEnd = oldText.length;
+  let newEnd = newText.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    oldText.charCodeAt(oldEnd - 1) === newText.charCodeAt(newEnd - 1)
+  ) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  if (oldEnd > start) {
+    ytext.delete(start, oldEnd - start);
+  }
+  if (newEnd > start) {
+    ytext.insert(start, newText.slice(start, newEnd));
+  }
+}
+
 export class ShareSession {
   public readonly ledger: PermissionLedger;
   private ledgerDoc = new Y.Doc();
@@ -80,9 +109,11 @@ export class ShareSession {
   >();
   private pendingSyncReq = new Set<string>();
   private pendingBlobReq = new Set<string>();
+  private lastSyncedBlobSha = new Map<string, string>();
 
   private room: WebRTCRoom | null = null;
   private cekRaw: Uint8Array | null = null;
+  private cekEpoch = 0;
   private writingPaths = new Set<string>();
   private diskFlushTimers = new Map<string, number>();
   private started = false;
@@ -112,8 +143,12 @@ export class ShareSession {
     return this.peerCount;
   }
 
-  public getMyRole(): Role | null {
-    return this.ledger.getRole(this.identity.pubKeyId);
+  public getMyPermissions(): EffectivePermissions {
+    return this.ledger.getEffectivePermissions(this.identity.pubKeyId);
+  }
+
+  public getMyRoleLabel(): string {
+    return this.ledger.formatRoleLabel(this.identity.pubKeyId);
   }
 
   public getShareCode(): string {
@@ -156,6 +191,7 @@ export class ShareSession {
 
     if (this.config.ownerPubKeyId === this.identity.pubKeyId && this.ledger.getOps().length === 0) {
       const initOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+        opId: crypto.randomUUID(),
         seq: 1,
         op: "init",
         pubKeyId: this.identity.pubKeyId,
@@ -169,23 +205,24 @@ export class ShareSession {
 
     if (this.config.ownerCekB64) {
       this.cekRaw = base64ToUint8(this.config.ownerCekB64);
-    } else if (this.config.ownerPubKeyId === this.identity.pubKeyId) {
+      this.cekEpoch = 1;
+    }
+    await this.tryUnwrapMyKey();
+
+    if (!this.cekRaw && this.config.ownerPubKeyId === this.identity.pubKeyId) {
       const fresh = await generateRawCek();
       this.cekRaw = fresh;
+      this.cekEpoch = this.ledger.getEpoch();
       this.config.ownerCekB64 = uint8ToBase64(fresh);
       await this.onSaveConfig();
-    } else {
-      await this.tryUnwrapMyKey();
     }
 
-    // Open all known CRDT docs from IndexedDB first
     for (const [relPath, meta] of this.filesMap.entries()) {
       if (!meta.deleted && (meta.kind ?? "crdt") === "crdt") {
         await this.ensureNoteDoc(meta.docId, relPath, true);
       }
     }
 
-    // Scan local disk for initial seed OR offline/older changes by authorized writers
     if (this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) {
       await this.scanLocalDiskOnStartup();
     }
@@ -238,10 +275,21 @@ export class ShareSession {
   }
 
   private async tryUnwrapMyKey(): Promise<boolean> {
+    if (!this.ledger.isAuthorizedReader(this.identity.pubKeyId)) {
+      if (this.config.ownerPubKeyId !== this.identity.pubKeyId) {
+        this.cekRaw = null;
+      }
+      return false;
+    }
     const wrapped = this.ledger.getWrappedKeyFor(this.identity.pubKeyId);
-    if (!wrapped) return false;
+    if (!wrapped || wrapped.epoch <= this.cekEpoch) return false;
     try {
       this.cekRaw = await unwrapCekFromPeer(this.identity.ecdhPrivateJwk, wrapped.wrappedCek);
+      this.cekEpoch = wrapped.epoch;
+      if (this.config.ownerPubKeyId === this.identity.pubKeyId) {
+        this.config.ownerCekB64 = uint8ToBase64(this.cekRaw);
+        await this.onSaveConfig();
+      }
       return true;
     } catch {
       return false;
@@ -255,13 +303,22 @@ export class ShareSession {
     }
   }
 
-  public async addMemberByKey(bundle: UserKeyBundle, role: Role, customName?: string) {
-    if (this.config.ownerPubKeyId !== this.identity.pubKeyId || !this.cekRaw) {
-      throw new Error("Only the share owner can add members.");
+  public async addMemberByKey(
+    bundle: UserKeyBundle,
+    canWrite: boolean,
+    canShare: boolean,
+    customName?: string
+  ) {
+    const myPerms = this.getMyPermissions();
+    if (!myPerms.canShare || !this.cekRaw) {
+      throw new Error("You do not have permission to share or manage members.");
     }
     if (bundle.pubKeyId === this.identity.pubKeyId) {
-      throw new Error("You are already the owner.");
+      throw new Error("You are already a member.");
     }
+
+    const effectiveWrite = canWrite && myPerms.canWrite;
+    const effectiveShare = canShare && myPerms.canShare;
 
     const wrappedCek = await wrapCekForPeer(
       this.identity.ecdhPrivateJwk,
@@ -270,13 +327,16 @@ export class ShareSession {
       this.cekRaw
     );
     const op = await signLedgerOp(this.identity.signingPrivateJwk, {
+      opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
       op: "grant",
       targetPubKeyId: bundle.pubKeyId,
       targetSigningJwk: bundle.signingPublicJwk,
       targetEcdhJwk: bundle.ecdhPublicJwk,
       targetName: customName?.trim() || bundle.name || "Peer",
-      role,
+      parentPubKeyId: this.identity.pubKeyId,
+      canWrite: effectiveWrite,
+      canShare: effectiveShare,
       epoch: this.ledger.getEpoch(),
       wrappedCek,
       ts: Date.now(),
@@ -287,10 +347,18 @@ export class ShareSession {
     this.onUiUpdate();
   }
 
-  public async changeMemberRole(targetPubKeyId: string, newRole: Role) {
-    if (this.config.ownerPubKeyId !== this.identity.pubKeyId || !this.cekRaw) return;
+  public async changeMemberPermissions(
+    targetPubKeyId: string,
+    canWrite: boolean,
+    canShare: boolean
+  ) {
+    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId) || !this.cekRaw) return;
     const member = this.ledger.getMembers().find((m) => m.pubKeyId === targetPubKeyId);
-    if (!member || member.pubKeyId === this.identity.pubKeyId) return;
+    if (!member) return;
+
+    const myPerms = this.getMyPermissions();
+    const effectiveWrite = canWrite && myPerms.canWrite;
+    const effectiveShare = canShare && myPerms.canShare;
 
     const wrappedCek = await wrapCekForPeer(
       this.identity.ecdhPrivateJwk,
@@ -299,13 +367,16 @@ export class ShareSession {
       this.cekRaw
     );
     const op = await signLedgerOp(this.identity.signingPrivateJwk, {
+      opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
       op: "grant",
       targetPubKeyId: member.pubKeyId,
       targetSigningJwk: member.signingJwk,
       targetEcdhJwk: member.ecdhJwk,
       targetName: member.name,
-      role: newRole,
+      parentPubKeyId: member.parentPubKeyId,
+      canWrite: effectiveWrite,
+      canShare: effectiveShare,
       epoch: this.ledger.getEpoch(),
       wrappedCek,
       ts: Date.now(),
@@ -317,11 +388,11 @@ export class ShareSession {
   }
 
   public async revokeMember(targetPubKeyId: string) {
-    if (this.config.ownerPubKeyId !== this.identity.pubKeyId) return;
-    if (targetPubKeyId === this.identity.pubKeyId) return;
+    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) return;
 
     const nextEpoch = this.ledger.getEpoch() + 1;
     const revokeOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+      opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
       op: "revoke",
       targetPubKeyId,
@@ -333,12 +404,16 @@ export class ShareSession {
 
     const freshCek = await generateRawCek();
     this.cekRaw = freshCek;
-    this.config.ownerCekB64 = uint8ToBase64(freshCek);
-    await this.onSaveConfig();
+    this.cekEpoch = nextEpoch;
+    if (this.config.ownerPubKeyId === this.identity.pubKeyId) {
+      this.config.ownerCekB64 = uint8ToBase64(freshCek);
+      await this.onSaveConfig();
+    }
 
     const opsToSend: LedgerOp[] = [revokeOp];
     for (const m of this.ledger.getMembers()) {
-      if (m.revoked || m.pubKeyId === this.identity.pubKeyId) continue;
+      if (m.pubKeyId === this.identity.pubKeyId) continue;
+      if (!this.ledger.isAuthorizedReader(m.pubKeyId)) continue;
       const wrappedCek = await wrapCekForPeer(
         this.identity.ecdhPrivateJwk,
         this.identity.ecdhPublicJwk,
@@ -346,6 +421,7 @@ export class ShareSession {
         freshCek
       );
       const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+        opId: crypto.randomUUID(),
         seq: this.ledger.getNextSeq(),
         op: "wrap_key",
         targetPubKeyId: m.pubKeyId,
@@ -359,7 +435,11 @@ export class ShareSession {
     }
 
     this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
-    this.room?.disconnectPubKey(targetPubKeyId);
+    for (const m of this.ledger.getMembers()) {
+      if (!this.ledger.isAuthorizedReader(m.pubKeyId)) {
+        this.room?.disconnectPubKey(m.pubKeyId);
+      }
+    }
     this.onUiUpdate();
   }
 
@@ -375,17 +455,14 @@ export class ShareSession {
         const hadCek = this.cekRaw !== null;
         await this.tryUnwrapMyKey();
         if (!hadCek && this.cekRaw) {
-          new Notice(`P2P: Unlocked "${this.config.name}" as ${this.getMyRole()}`);
+          new Notice(`P2P: Unlocked "${this.config.name}" (${this.getMyRoleLabel()})`);
           this.requestAllDocSyncs(remotePeerId);
           this.broadcastAllAwareness(remotePeerId);
           void this.reconcileManifestToDisk(remotePeerId);
         }
-        if (
-          this.ledger.getRole(this.identity.pubKeyId) === null &&
-          this.config.ownerPubKeyId !== this.identity.pubKeyId
-        ) {
+        if (!this.ledger.isAuthorizedReader(this.identity.pubKeyId) && this.config.ownerPubKeyId !== this.identity.pubKeyId) {
           this.cekRaw = null;
-          new Notice(`P2P: Access to "${this.config.name}" is revoked or not yet granted.`);
+          new Notice(`P2P: Access to "${this.config.name}" was revoked or not yet granted.`);
         }
         this.onUiUpdate();
       }
@@ -444,8 +521,7 @@ export class ShareSession {
         msg.rawBytes,
         Math.round((acc.received / acc.totalChunks) * msg.rawBytes)
       );
-      const isMeta = msg.docId === META_DOC_ID;
-      if (!isMeta) {
+      if (msg.docId !== META_DOC_ID) {
         const vaultDest = this.resolveVaultPath(msg.relPath);
         this.onTransferUpdate({
           id: msg.transferId,
@@ -540,7 +616,7 @@ export class ShareSession {
           }
           const digest = await sha256Hex(merged);
           if (digest === msg.sha256) {
-            await this.writeBinaryToDisk(vaultDest, merged);
+            await this.writeBinaryWithConflictCheck(vaultDest, merged, msg.sha256);
           }
         }
       } catch {}
@@ -586,6 +662,7 @@ export class ShareSession {
         const actualRel = this.findRelPathByDocId(docId) ?? relPath;
         const entry = await this.ensureNoteDoc(docId, actualRel, true);
         Y.applyUpdate(entry.doc, update, "remote");
+
         const wasRequested = this.pendingSyncReq.delete(docId);
         const vaultDest = this.resolveVaultPath(actualRel);
         const isLiveOpen = this.onActiveEditorCheck(vaultDest);
@@ -831,7 +908,9 @@ export class ShareSession {
       return clean === root ? "." : null;
     }
     if (root === "/") {
-      if (clean.startsWith(".obsidian/") || clean === ".obsidian") return null;
+      if (clean.startsWith(".obsidian/") || clean === ".obsidian" || clean.startsWith(".p2p-trash/")) {
+        return null;
+      }
       return clean;
     }
     if (clean.startsWith(root + "/")) {
@@ -845,6 +924,7 @@ export class ShareSession {
   public resolveVaultPath(relPath: string): string {
     const root = normalizePath(this.config.localPath);
     if (this.config.type === "note" || relPath === ".") return root;
+    if (root === "/") return normalizePath(relPath);
     return normalizePath(`${root}/${relPath}`);
   }
 
@@ -902,43 +982,23 @@ export class ShareSession {
   public async getBindingForVaultPath(vaultPath: string): Promise<{
     ytext: Y.Text;
     awareness: awarenessProtocol.Awareness;
-    role: Role | null;
+    canWrite: boolean;
+    roleLabel: string;
   } | null> {
     if (!vaultPath.toLowerCase().endsWith(".md")) return null;
     const relPath = this.resolveRelPath(vaultPath);
     if (relPath === null) return null;
     const meta = this.filesMap.get(relPath);
     if (!meta || meta.deleted || (meta.kind ?? "crdt") !== "crdt") return null;
-    const entry = await this.ensureNoteDoc(meta.docId, relPath);
+    const entry = await this.ensureNoteDoc(meta.docId, relPath, true);
     this.broadcastAwarenessForDoc(meta.docId);
+    const perms = this.getMyPermissions();
     return {
       ytext: entry.doc.getText("content"),
       awareness: entry.awareness,
-      role: this.getMyRole(),
+      canWrite: perms.canWrite,
+      roleLabel: this.getMyRoleLabel(),
     };
-  }
-
-  private applyMinimalDiffToYText(ytext: Y.Text, newText: string) {
-    const currentText = ytext.toString();
-    if (currentText === newText) return;
-
-    let start = 0;
-    while (start < currentText.length && start < newText.length && currentText[start] === newText[start]) {
-      start++;
-    }
-
-    let endCur = currentText.length - 1;
-    let endNew = newText.length - 1;
-    while (endCur >= start && endNew >= start && currentText[endCur] === newText[endNew]) {
-      endCur--;
-      endNew--;
-    }
-
-    const deleteLen = endCur - start + 1;
-    const insertText = newText.slice(start, endNew + 1);
-
-    if (deleteLen > 0) ytext.delete(start, deleteLen);
-    if (insertText.length > 0) ytext.insert(start, insertText);
   }
 
   private async scanLocalDiskOnStartup() {
@@ -978,9 +1038,7 @@ export class ShareSession {
           const entry = await this.ensureNoteDoc(existingMeta.docId, relPath, true);
           const ytext = entry.doc.getText("content");
           if (ytext.toString() !== content) {
-            entry.doc.transact(() => {
-              this.applyMinimalDiffToYText(ytext, content);
-            }, "disk");
+            entry.doc.transact(() => applyMinimalDiffToYText(ytext, content), "disk");
             this.filesMap.set(relPath, {
               ...existingMeta,
               size: new TextEncoder().encode(content).length,
@@ -989,9 +1047,9 @@ export class ShareSession {
           }
         }
       } else {
-        // Binary attachment
         const buf = await this.app.vault.readBinary(file);
         const digest = await sha256Hex(new Uint8Array(buf));
+        this.lastSyncedBlobSha.set(file.path, digest);
         if (!existingMeta || existingMeta.deleted || existingMeta.sha256 !== digest) {
           this.filesMap.set(relPath, {
             kind: "blob",
@@ -1014,7 +1072,7 @@ export class ShareSession {
           out.push(child);
         }
       } else if (child instanceof TFolder) {
-        if (child.name !== ".obsidian") {
+        if (child.name !== ".obsidian" && child.name !== ".p2p-trash") {
           out.push(...this.collectAllFiles(child));
         }
       }
@@ -1030,12 +1088,27 @@ export class ShareSession {
       if (meta.deleted) {
         const existing = this.app.vault.getAbstractFileByPath(vaultPath);
         if (existing instanceof TFile) {
-          this.writingPaths.add(vaultPath);
-          try {
-            await this.app.vault.delete(existing);
-          } finally {
-            this.writingPaths.delete(vaultPath);
+          // If this docId was moved to a new non-deleted path, rename directly instead of trashing!
+          const movedToRel = this.findRelPathByDocId(meta.docId);
+          if (movedToRel && movedToRel !== relPath) {
+            const movedVaultPath = this.resolveVaultPath(movedToRel);
+            if (!this.app.vault.getAbstractFileByPath(movedVaultPath)) {
+              await this.ensureParentFolders(movedVaultPath);
+              this.writingPaths.add(vaultPath);
+              this.writingPaths.add(movedVaultPath);
+              try {
+                await this.app.vault.rename(existing, movedVaultPath);
+                await this.cleanupEmptyParents(existing.parent, normalizePath(this.config.localPath));
+              } finally {
+                window.setTimeout(() => {
+                  this.writingPaths.delete(vaultPath);
+                  this.writingPaths.delete(movedVaultPath);
+                }, 200);
+              }
+              continue;
+            }
           }
+          await this.moveToSafeTrash(existing, relPath);
         }
         continue;
       }
@@ -1046,12 +1119,10 @@ export class ShareSession {
         const entry = await this.ensureNoteDoc(meta.docId, relPath, true);
         const localText = entry.doc.getText("content").toString();
 
-        // Request sync for newly discovered or empty older docs from online peers
         if (!existedBefore || specificPeerId || ((meta.size ?? 0) > 0 && localText.length === 0)) {
           this.requestDocSyncFromPeers(meta.docId, specificPeerId);
         }
 
-        // Only flush immediately if we actually have content (or file is legitimately 0 bytes)
         if (localText.length > 0 || (meta.size ?? 0) === 0) {
           await this.flushDocToDiskIfMounted(relPath, entry.doc);
         }
@@ -1061,7 +1132,10 @@ export class ShareSession {
         if (existing instanceof TFile) {
           const buf = await this.app.vault.readBinary(existing);
           const localSha = await sha256Hex(new Uint8Array(buf));
-          if (localSha === meta.sha256) needsDownload = false;
+          if (localSha === meta.sha256) {
+            this.lastSyncedBlobSha.set(vaultPath, localSha);
+            needsDownload = false;
+          }
         }
         if (needsDownload && !this.pendingBlobReq.has(relPath) && this.room && this.cekRaw) {
           const peers = specificPeerId ? [specificPeerId] : this.room.getOpenPeerIds();
@@ -1075,6 +1149,43 @@ export class ShareSession {
           }
         }
       }
+    }
+  }
+
+  private async moveToSafeTrash(file: TFile, relPath: string) {
+    const parent = file.parent;
+    const baseTrash = `.p2p-trash/${this.config.shareId}/${relPath}`;
+    let targetPath = normalizePath(baseTrash);
+    if (this.app.vault.getAbstractFileByPath(targetPath)) {
+      const dot = targetPath.lastIndexOf(".");
+      const ts = Date.now();
+      targetPath =
+        dot > targetPath.lastIndexOf("/")
+          ? `${targetPath.slice(0, dot)}.${ts}${targetPath.slice(dot)}`
+          : `${targetPath}.${ts}`;
+    }
+
+    await this.ensureParentFolders(targetPath);
+    this.writingPaths.add(file.path);
+    this.writingPaths.add(targetPath);
+    try {
+      await this.app.vault.rename(file, targetPath);
+      await this.cleanupEmptyParents(parent, normalizePath(this.config.localPath));
+    } finally {
+      window.setTimeout(() => {
+        this.writingPaths.delete(file.path);
+        this.writingPaths.delete(targetPath);
+      }, 200);
+    }
+  }
+
+  private async cleanupEmptyParents(folder: TFolder | null, stopAtRoot: string) {
+    let cur = folder;
+    while (cur && cur.path && normalizePath(cur.path) !== stopAtRoot && cur.path !== "/") {
+      if (cur.children.length > 0) break;
+      const parent = cur.parent;
+      await this.app.vault.delete(cur).catch(() => {});
+      cur = parent;
     }
   }
 
@@ -1112,17 +1223,32 @@ export class ShareSession {
     }
   }
 
-  private async writeBinaryToDisk(vaultPath: string, bytes: Uint8Array) {
+  private async writeBinaryWithConflictCheck(vaultPath: string, bytes: Uint8Array, remoteSha: string) {
     const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     const existing = this.app.vault.getAbstractFileByPath(vaultPath);
     this.writingPaths.add(vaultPath);
     try {
       if (existing instanceof TFile) {
-        await this.app.vault.modifyBinary(existing, ab);
+        const curBuf = await this.app.vault.readBinary(existing);
+        const curSha = await sha256Hex(new Uint8Array(curBuf));
+        const lastKnown = this.lastSyncedBlobSha.get(vaultPath);
+        if (curSha !== remoteSha && lastKnown !== curSha) {
+          const ext = existing.extension ? `.${existing.extension}` : "";
+          const base = existing.path.slice(0, existing.path.length - ext.length);
+          const conflictPath = normalizePath(`${base}.conflict.${Date.now()}${ext}`);
+          this.writingPaths.add(conflictPath);
+          await this.app.vault.rename(existing, conflictPath);
+          window.setTimeout(() => this.writingPaths.delete(conflictPath), 200);
+          new Notice(`P2P binary conflict: kept local copy at ${conflictPath}`);
+          await this.app.vault.createBinary(vaultPath, ab);
+        } else {
+          await this.app.vault.modifyBinary(existing, ab);
+        }
       } else if (!existing) {
         await this.ensureParentFolders(vaultPath);
         await this.app.vault.createBinary(vaultPath, ab);
       }
+      this.lastSyncedBlobSha.set(vaultPath, remoteSha);
     } finally {
       window.setTimeout(() => this.writingPaths.delete(vaultPath), 200);
     }
@@ -1148,13 +1274,14 @@ export class ShareSession {
     if (relPath === null) return;
 
     if (isCrdtExtension(file.extension)) {
-      if (this.onActiveEditorCheck(file.path)) {
-        const meta = this.filesMap.get(relPath);
-        if (meta && !meta.deleted) return;
+      const existingMeta = this.filesMap.get(relPath);
+      if (this.onActiveEditorCheck(file.path) && existingMeta && !existingMeta.deleted) {
+        return;
       }
+
       const content = await this.app.vault.read(file);
       const byteLen = new TextEncoder().encode(content).length;
-      let meta = this.filesMap.get(relPath);
+      let meta = existingMeta;
       if (!meta || meta.deleted || (meta.kind ?? "crdt") !== "crdt") {
         const docId = this.config.type === "note" ? this.config.shareId : crypto.randomUUID();
         meta = {
@@ -1171,13 +1298,12 @@ export class ShareSession {
       const entry = await this.ensureNoteDoc(meta.docId, relPath, true);
       const ytext = entry.doc.getText("content");
       if (ytext.toString() !== content) {
-        entry.doc.transact(() => {
-          this.applyMinimalDiffToYText(ytext, content);
-        }, "disk");
+        entry.doc.transact(() => applyMinimalDiffToYText(ytext, content), "disk");
       }
     } else {
       const buf = await this.app.vault.readBinary(file);
       const digest = await sha256Hex(new Uint8Array(buf));
+      this.lastSyncedBlobSha.set(file.path, digest);
       const existing = this.filesMap.get(relPath);
       if (!existing || existing.deleted || existing.sha256 !== digest) {
         this.filesMap.set(relPath, {
@@ -1204,6 +1330,31 @@ export class ShareSession {
   }
 
   public async handleLocalFileRename(file: TFile, oldPath: string) {
+    if (this.writingPaths.has(file.path) || this.writingPaths.has(oldPath)) return;
+    if (!this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
+
+    const oldRel = this.resolveRelPath(oldPath);
+    const newRel = this.resolveRelPath(file.path);
+
+    if (oldRel !== null && newRel !== null) {
+      const oldMeta = this.filesMap.get(oldRel);
+      if (oldMeta && !oldMeta.deleted) {
+        this.metaDoc.transact(() => {
+          this.filesMap.set(newRel, { ...oldMeta, updatedAt: Date.now() });
+          this.filesMap.set(oldRel, { ...oldMeta, deleted: true, updatedAt: Date.now() });
+        });
+        if (isCrdtExtension(file.extension)) {
+          const entry = await this.ensureNoteDoc(oldMeta.docId, newRel, true);
+          const content = await this.app.vault.read(file);
+          const ytext = entry.doc.getText("content");
+          if (ytext.toString() !== content) {
+            entry.doc.transact(() => applyMinimalDiffToYText(ytext, content), "disk");
+          }
+        }
+        return;
+      }
+    }
+
     await this.handleLocalFileDelete(oldPath);
     await this.handleLocalFileCreateOrModify(file);
   }
