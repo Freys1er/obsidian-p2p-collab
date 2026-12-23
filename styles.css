@@ -336,3 +336,165 @@
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary-alt, var(--background-secondary));
 }
+/* P2P Modal UX */
+.p2p-modal-wide .modal-content {
+  min-width: min(560px, 90vw);
+}
+
+.p2p-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.p2p-modal-title {
+  margin: 0 0 2px 0;
+}
+
+.p2p-tab-bar {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.p2p-tab-btn {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.p2p-tab-btn.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.p2p-search-input {
+  width: 100%;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.p2p-perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p2p-perm-card {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p2p-perm-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p2p-perm-name-col {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.p2p-source-tag {
+  font-size: 10px;
+  color: var(--text-muted);
+  align-self: center;
+}
+
+.p2p-badge-none {
+  background: var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.p2p-pill-bar {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.p2p-pill-btn {
+  font-size: 11px;
+  padding: 3px 9px;
+  height: auto;
+  border-radius: 999px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.p2p-pill-btn.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.p2p-pill-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.p2p-tree-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.p2p-access-rule-row,
+.p2p-folder-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  flex-wrap: wrap;
+}
+
+.p2p-rule-path {
+  font-size: 12px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.p2p-grant-box {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.p2p-grant-controls {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.p2p-grant-select {
+  flex: 1;
+  min-width: 160px;
+}

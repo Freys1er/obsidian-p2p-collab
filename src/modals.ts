@@ -263,6 +263,9 @@ export class ContactsModal extends Modal {
 }
 
 export class PathPermissionsModal extends Modal {
+  private searchQuery = "";
+  private showRevoked = false;
+
   constructor(
     app: App,
     private plugin: P2PCollabPlugin,
@@ -273,6 +276,7 @@ export class PathPermissionsModal extends Modal {
   }
 
   onOpen() {
+    this.modalEl.addClass("p2p-modal-wide");
     this.render();
   }
 
@@ -280,12 +284,26 @@ export class PathPermissionsModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
 
-    const label = this.relPath === "." ? `${this.session.config.name} (Share Root)` : this.relPath;
-    contentEl.createEl("h3", { text: `Permissions: ${label}` });
-    contentEl.createEl("p", {
-      text: `Share: ${this.session.config.name} · Right-click any folder/file to manage access.`,
-      cls: "p2p-muted",
+    const header = contentEl.createDiv({ cls: "p2p-modal-header" });
+    const titleWrap = header.createDiv();
+    const isRoot = this.relPath === ".";
+    const breadcrumb = isRoot
+      ? `${this.session.config.name} (Share Root)`
+      : `${this.session.config.name} / ${this.relPath}`;
+    titleWrap.createEl("h3", {
+      text: isRoot ? this.session.config.name : this.relPath.split("/").pop() || this.relPath,
+      cls: "p2p-modal-title",
     });
+    titleWrap.createDiv({ text: breadcrumb, cls: "p2p-muted" });
+
+    const manageBtn = header.createEl("button", {
+      text: "Open Share Manager",
+      cls: "p2p-btn-subtle",
+    });
+    manageBtn.onclick = () => {
+      this.close();
+      new ManageShareModal(this.app, this.plugin, this.session).open();
+    };
 
     const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
     const myPerm = this.session.ledger.getEffectivePathPermission(myPubKeyId, this.relPath);
@@ -296,80 +314,151 @@ export class PathPermissionsModal extends Modal {
       return;
     }
 
-    const list = contentEl.createDiv({ cls: "p2p-tree" });
+    const totalActive = this.session.ledger
+      .getMembers()
+      .filter((m) => this.session.ledger.isActiveMember(m.pubKeyId)).length;
+    if (totalActive > 4) {
+      const search = contentEl.createEl("input", {
+        type: "text",
+        value: this.searchQuery,
+        placeholder: "Filter members...",
+        cls: "p2p-search-input",
+      });
+      search.oninput = () => {
+        this.searchQuery = search.value;
+        this.render();
+      };
+    }
+
+    const list = contentEl.createDiv({ cls: "p2p-perm-list" });
+    const revokedMembers: MemberState[] = [];
+
     for (const r of roots) {
-      this.renderMemberRow(list, r, 0, myPubKeyId, myPerm);
+      this.renderMemberBranch(list, r, 0, myPubKeyId, myPerm, revokedMembers);
+    }
+
+    if (revokedMembers.length > 0) {
+      const toggleRevoked = contentEl.createEl("button", {
+        text: `${this.showRevoked ? "Hide" : "Show"} Revoked (${revokedMembers.length})`,
+        cls: "p2p-btn-subtle p2p-btn-muted",
+      });
+      toggleRevoked.style.marginTop = "10px";
+      toggleRevoked.onclick = () => {
+        this.showRevoked = !this.showRevoked;
+        this.render();
+      };
+
+      if (this.showRevoked) {
+        const revList = contentEl.createDiv({ cls: "p2p-perm-list" });
+        for (const m of revokedMembers) {
+          const row = revList.createDiv({ cls: "p2p-perm-card" });
+          const alias = this.plugin.settings.contacts.find((c) => c.pubKeyId === m.pubKeyId)?.name;
+          row.createDiv({
+            text: `${alias || m.name || "Peer"} (${m.pubKeyId.slice(0, 8)}) · REVOKED`,
+            cls: "p2p-muted",
+          });
+        }
+      }
     }
   }
 
-  private renderMemberRow(
+  private renderMemberBranch(
     container: HTMLElement,
     member: MemberState,
     depth: number,
     myPubKeyId: string,
-    myPerm: PathPerm
+    myPerm: PathPerm,
+    revokedOut: MemberState[]
   ) {
-    const eff = this.session.ledger.getEffectivePathPermission(member.pubKeyId, this.relPath);
-    const explicit = member.pathRules.get(this.relPath);
-    const canManage = this.session.ledger.canManage(myPubKeyId, member.pubKeyId);
+    const active = this.session.ledger.isActiveMember(member.pubKeyId);
+    if (!active) {
+      revokedOut.push(member);
+      for (const child of this.session.ledger.getChildren(member.pubKeyId)) {
+        this.renderMemberBranch(container, child, depth + 1, myPubKeyId, myPerm, revokedOut);
+      }
+      return;
+    }
+
     const localAlias = this.plugin.settings.contacts.find((c) => c.pubKeyId === member.pubKeyId)?.name;
+    const displayName = localAlias || member.name || "Peer";
+    const q = this.searchQuery.trim().toLowerCase();
+    const matchesSearch = !q || displayName.toLowerCase().includes(q);
 
-    const row = container.createDiv({ cls: "p2p-tree-row" });
-    row.style.marginLeft = `${depth * 14}px`;
+    if (matchesSearch) {
+      const eff = this.session.ledger.getEffectivePathPermission(member.pubKeyId, this.relPath);
+      const explicit = member.pathRules.get(this.relPath);
+      const isOwner = member.pubKeyId === this.session.config.ownerPubKeyId;
+      const canManage = this.session.ledger.canManage(myPubKeyId, member.pubKeyId);
 
-    const left = row.createDiv();
-    left.createDiv({ text: `${localAlias || member.name || "Peer"}` });
-    const statusText = !this.session.ledger.isActiveMember(member.pubKeyId)
-      ? "REVOKED"
-      : member.pubKeyId === this.session.config.ownerPubKeyId
-      ? "OWNER (Write)"
-      : `Effective: ${eff.toUpperCase()}${explicit ? ` (set: ${explicit})` : " (inherited)"}`;
-    left.createDiv({ text: statusText, cls: "p2p-muted" });
+      const card = container.createDiv({ cls: "p2p-perm-card" });
+      card.style.marginLeft = `${depth * 14}px`;
 
-    if (canManage && this.session.ledger.isActiveMember(member.pubKeyId)) {
-      const sel = row.createEl("select", { cls: "dropdown" });
-      const opts: Array<{ val: ExplicitPathRule; label: string }> = [
-        { val: "inherit", label: "Inherit" },
-        { val: "none", label: "No Access" },
-      ];
-      if (myPerm === "read" || myPerm === "write") {
-        opts.push({ val: "read", label: "Read" });
+      const top = card.createDiv({ cls: "p2p-perm-top" });
+      const nameCol = top.createDiv({ cls: "p2p-perm-name-col" });
+      nameCol.createSpan({ text: displayName, cls: "p2p-share-name" });
+      if (member.pubKeyId === myPubKeyId) {
+        nameCol.createSpan({ text: "you", cls: "p2p-key-pill" });
       }
-      if (myPerm === "write") {
-        opts.push({ val: "write", label: "Write" });
+
+      const statusCol = top.createDiv({ cls: "p2p-badges" });
+      if (isOwner) {
+        statusCol.createSpan({ text: "OWNER · WRITE", cls: "p2p-badge p2p-badge-owner" });
+      } else {
+        const effClass =
+          eff === "write" ? "p2p-badge-editor" : eff === "read" ? "p2p-badge-reader" : "p2p-badge-none";
+        const effLabel = eff === "none" ? "NO ACCESS" : eff.toUpperCase();
+        statusCol.createSpan({ text: effLabel, cls: `p2p-badge ${effClass}` });
+        statusCol.createSpan({
+          text: explicit ? "custom" : "inherited",
+          cls: "p2p-source-tag",
+        });
       }
-      for (const o of opts) {
-        const optEl = sel.createEl("option", { value: o.val, text: o.label });
-        if ((explicit ?? "inherit") === o.val) optEl.selected = true;
-      }
-      sel.onchange = async () => {
-        try {
-          await this.session.setPathPermission(
-            member.pubKeyId,
-            this.relPath,
-            sel.value as ExplicitPathRule
-          );
-          this.render();
-        } catch (err) {
-          new Notice(err instanceof Error ? err.message : "Failed to set permission.");
-          this.render();
+
+      if (canManage) {
+        const pillBar = card.createDiv({ cls: "p2p-pill-bar" });
+        const currentChoice: ExplicitPathRule = explicit ?? "inherit";
+        const options: Array<{ val: ExplicitPathRule; label: string; enabled: boolean }> = [
+          { val: "inherit", label: "Inherit", enabled: true },
+          { val: "none", label: "No Access", enabled: true },
+          { val: "read", label: "Read", enabled: myPerm === "read" || myPerm === "write" },
+          { val: "write", label: "Write", enabled: myPerm === "write" },
+        ];
+
+        for (const opt of options) {
+          const btn = pillBar.createEl("button", {
+            text: opt.label,
+            cls: `p2p-pill-btn${currentChoice === opt.val ? " is-active" : ""}`,
+          });
+          btn.disabled = !opt.enabled;
+          btn.onclick = async () => {
+            if (currentChoice === opt.val) return;
+            try {
+              await this.session.setPathPermission(member.pubKeyId, this.relPath, opt.val);
+              this.render();
+            } catch (err) {
+              new Notice(err instanceof Error ? err.message : "Failed to update permission.");
+            }
+          };
         }
-      };
+      }
     }
 
     for (const child of this.session.ledger.getChildren(member.pubKeyId)) {
-      this.renderMemberRow(container, child, depth + 1, myPubKeyId, myPerm);
+      this.renderMemberBranch(container, child, depth + 1, myPubKeyId, myPerm, revokedOut);
     }
   }
 }
 
 export class ManageShareModal extends Modal {
-  private selectedContactId = "";
+  private activeTab: "members" | "folders" | "add" = "members";
+  private addMode: "contacts" | "paste" = "contacts";
   private pastedKey = "";
   private customNickname = "";
   private saveToContacts = true;
   private collapsed = new Set<string>();
   private selectedMemberId: string | null = null;
+  private confirmRevokeId: string | null = null;
+  private pathFilter = "";
   private grantPathInput = ".";
   private grantPermChoice: PathPerm = "read";
 
@@ -378,6 +467,10 @@ export class ManageShareModal extends Modal {
   }
 
   onOpen() {
+    this.modalEl.addClass("p2p-modal-wide");
+    if (this.plugin.settings.contacts.length === 0) {
+      this.addMode = "paste";
+    }
     this.render();
   }
 
@@ -385,109 +478,65 @@ export class ManageShareModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
 
-    contentEl.createEl("h3", { text: `Manage "${this.session.config.name}"` });
-    contentEl.createEl("p", {
-      text: `Path: ${this.session.config.localPath || "(Unmounted)"} · Peers live: ${this.session.getPeerCount()}`,
+    const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
+    const isActive = this.session.ledger.isActiveMember(myPubKeyId);
+    const activeCount = this.session.ledger
+      .getMembers()
+      .filter((m) => this.session.ledger.isActiveMember(m.pubKeyId)).length;
+
+    // Header
+    const header = contentEl.createDiv({ cls: "p2p-modal-header" });
+    const titleWrap = header.createDiv();
+    titleWrap.createEl("h3", { text: this.session.config.name, cls: "p2p-modal-title" });
+    titleWrap.createDiv({
+      text: `${this.session.config.type === "folder" ? "Folder" : "File"} · ${this.session.config.localPath || "unmounted"} · ${this.session.getPeerCount()} peer(s) live`,
       cls: "p2p-muted",
     });
 
-    const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
-    const isActive = this.session.ledger.isActiveMember(myPubKeyId);
-
-    if (isActive) {
-      contentEl.createEl("h4", { text: "Add Member Under You" });
-      contentEl.createEl("p", {
-        text: "New members start with No Access until you assign folders/files to them.",
-        cls: "p2p-muted",
+    // Clean Tabs
+    const tabBar = contentEl.createDiv({ cls: "p2p-tab-bar" });
+    const tabs: Array<{ id: "members" | "folders" | "add"; label: string; show: boolean }> = [
+      { id: "members", label: `Members (${activeCount})`, show: true },
+      { id: "folders", label: "Folders & Files", show: true },
+      { id: "add", label: "+ Add Member", show: isActive },
+    ];
+    for (const t of tabs) {
+      if (!t.show) continue;
+      const btn = tabBar.createEl("button", {
+        text: t.label,
+        cls: `p2p-tab-btn${this.activeTab === t.id ? " is-active" : ""}`,
       });
-
-      const contacts = this.plugin.settings.contacts;
-      if (contacts.length > 0) {
-        new Setting(contentEl).setName("Pick Saved Contact").addDropdown((d) => {
-          d.addOption("", "-- Or paste key below --");
-          for (const c of contacts) {
-            d.addOption(c.pubKeyId, `${c.name} (${c.pubKeyId.slice(0, 8)})`);
-          }
-          d.setValue(this.selectedContactId).onChange((v) => {
-            this.selectedContactId = v;
-          });
-        });
-      }
-
-      new Setting(contentEl)
-        .setName("Paste Public Key")
-        .addTextArea((t) =>
-          t
-            .setPlaceholder("p2p-key:...")
-            .setValue(this.pastedKey)
-            .onChange((v) => (this.pastedKey = v.trim()))
-        );
-
-      new Setting(contentEl)
-        .setName("Nickname Override (optional)")
-        .addText((t) =>
-          t
-            .setPlaceholder("Use name from key")
-            .setValue(this.customNickname)
-            .onChange((v) => (this.customNickname = v.trim()))
-        );
-
-      new Setting(contentEl)
-        .setName("Save new key to Contacts")
-        .addToggle((t) => t.setValue(this.saveToContacts).onChange((v) => (this.saveToContacts = v)))
-        .addButton((b) =>
-          b
-            .setButtonText("Add Member")
-            .setCta()
-            .onClick(async () => {
-              try {
-                let bundle;
-                if (this.selectedContactId) {
-                  const c = this.plugin.settings.contacts.find(
-                    (x) => x.pubKeyId === this.selectedContactId
-                  );
-                  if (!c) throw new Error("Contact not found");
-                  bundle = {
-                    v: 1 as const,
-                    pubKeyId: c.pubKeyId,
-                    name: c.name,
-                    signingPublicJwk: c.signingPublicJwk,
-                    ecdhPublicJwk: c.ecdhPublicJwk,
-                  };
-                } else {
-                  bundle = decodeKeyBundle(this.pastedKey);
-                  if (this.saveToContacts) {
-                    await this.plugin.saveContact(bundle, this.customNickname);
-                  }
-                }
-                await this.session.addMemberByKey(bundle, this.customNickname);
-                await this.plugin.queueOfferForPeer(this.session, bundle);
-                this.selectedMemberId = bundle.pubKeyId;
-                new Notice(`Added ${this.customNickname || bundle.name}. Now grant them folder/file access below.`);
-                this.selectedContactId = "";
-                this.pastedKey = "";
-                this.customNickname = "";
-                this.render();
-              } catch (err) {
-                new Notice(err instanceof Error ? err.message : "Invalid public key.");
-              }
-            })
-        );
+      btn.onclick = () => {
+        this.activeTab = t.id;
+        this.render();
+      };
     }
 
-    contentEl.createEl("h4", { text: "Members (Click a member to view/edit folder access)" });
-    const treeEl = contentEl.createDiv({ cls: "p2p-tree" });
+    if (this.activeTab === "members") {
+      this.renderMembersTab(contentEl, myPubKeyId);
+    } else if (this.activeTab === "folders") {
+      this.renderFoldersTab(contentEl, myPubKeyId);
+    } else {
+      this.renderAddMemberTab(contentEl);
+    }
+  }
+
+  private renderMembersTab(contentEl: HTMLElement, myPubKeyId: string) {
     const roots = this.session.ledger.getChildren(null);
     if (roots.length === 0) {
-      treeEl.createDiv({ text: "Waiting for ledger sync...", cls: "p2p-muted" });
+      contentEl.createDiv({ text: "Waiting for ledger sync...", cls: "p2p-muted" });
       return;
     }
+
+    contentEl.createDiv({
+      text: "Click any member to view or edit their folder/file access.",
+      cls: "p2p-muted",
+    });
+
+    const treeEl = contentEl.createDiv({ cls: "p2p-tree" });
+    treeEl.style.marginTop = "8px";
     for (const root of roots) {
       this.renderTreeNode(treeEl, root, 0, myPubKeyId);
-    }
-
-    if (this.selectedMemberId) {
-      this.renderMemberAccessPanel(contentEl, this.selectedMemberId, myPubKeyId);
     }
   }
 
@@ -501,15 +550,16 @@ export class ManageShareModal extends Modal {
     const hasChildren = children.length > 0;
     const isCollapsed = this.collapsed.has(member.pubKeyId);
     const isActive = this.session.ledger.isActiveMember(member.pubKeyId);
+    const isSelected = this.selectedMemberId === member.pubKeyId;
     const canManage = this.session.ledger.canManage(myPubKeyId, member.pubKeyId);
+    const isOwner = member.pubKeyId === this.session.config.ownerPubKeyId;
 
-    const row = container.createDiv({ cls: "p2p-tree-row" });
-    if (this.selectedMemberId === member.pubKeyId) {
-      row.addClass("is-selected");
-    }
-    row.style.marginLeft = `${depth * 16}px`;
+    const wrap = container.createDiv({ cls: "p2p-tree-branch" });
+    wrap.style.marginLeft = `${depth * 14}px`;
 
+    const row = wrap.createDiv({ cls: `p2p-tree-row${isSelected ? " is-selected" : ""}` });
     const left = row.createDiv({ cls: "p2p-tree-left" });
+
     if (hasChildren) {
       const toggle = left.createEl("button", {
         text: isCollapsed ? ">" : "v",
@@ -527,36 +577,64 @@ export class ManageShareModal extends Modal {
 
     const localAlias = this.plugin.settings.contacts.find((c) => c.pubKeyId === member.pubKeyId)?.name;
     const info = left.createDiv({ cls: "p2p-tree-clickable" });
-    info.createDiv({
-      text: `${localAlias || member.name || "Peer"} (${member.pubKeyId.slice(0, 8)})`,
-      cls: isActive ? "" : "p2p-muted",
+    const nameLine = info.createDiv({ cls: "p2p-perm-name-col" });
+    nameLine.createSpan({
+      text: localAlias || member.name || "Peer",
+      cls: isActive ? "p2p-share-name" : "p2p-muted",
     });
+    if (member.pubKeyId === myPubKeyId) {
+      nameLine.createSpan({ text: "you", cls: "p2p-key-pill" });
+    }
+
     info.createDiv({
       text: this.session.ledger.getMemberSummaryLabel(member.pubKeyId),
       cls: "p2p-muted",
     });
-    info.onclick = () => {
-      this.selectedMemberId =
-        this.selectedMemberId === member.pubKeyId ? null : member.pubKeyId;
+
+    const toggleExpand = () => {
+      this.selectedMemberId = isSelected ? null : member.pubKeyId;
       this.render();
     };
+    info.onclick = toggleExpand;
 
     const controls = row.createDiv({ cls: "p2p-actions-row" });
-    const accessBtn = controls.createEl("button", { text: "Access", cls: "p2p-btn-subtle" });
-    accessBtn.onclick = () => {
-      this.selectedMemberId =
-        this.selectedMemberId === member.pubKeyId ? null : member.pubKeyId;
-      this.render();
-    };
+    if (!isOwner) {
+      const accessBtn = controls.createEl("button", {
+        text: isSelected ? "Hide Access" : "Access",
+        cls: "p2p-btn-subtle",
+      });
+      accessBtn.onclick = toggleExpand;
+    }
 
     if (canManage && isActive) {
-      const revokeBtn = controls.createEl("button", { text: "Revoke", cls: "p2p-btn-danger" });
+      const confirming = this.confirmRevokeId === member.pubKeyId;
+      const revokeBtn = controls.createEl("button", {
+        text: confirming ? "Confirm?" : "Revoke",
+        cls: confirming ? "p2p-btn-danger" : "p2p-btn-subtle p2p-btn-muted",
+      });
       revokeBtn.onclick = async () => {
+        if (!confirming) {
+          this.confirmRevokeId = member.pubKeyId;
+          this.render();
+          window.setTimeout(() => {
+            if (this.confirmRevokeId === member.pubKeyId) {
+              this.confirmRevokeId = null;
+              this.render();
+            }
+          }, 3000);
+          return;
+        }
+        this.confirmRevokeId = null;
         await this.session.revokeMember(member.pubKeyId);
         await this.plugin.cancelOffersForPeer(this.session.config.shareId, member.pubKeyId);
         if (this.selectedMemberId === member.pubKeyId) this.selectedMemberId = null;
         this.render();
       };
+    }
+
+    // Inline expanded access panel right under the clicked member!
+    if (isSelected && !isOwner) {
+      this.renderMemberAccessPanel(wrap, member.pubKeyId, myPubKeyId);
     }
 
     if (hasChildren && !isCollapsed) {
@@ -566,45 +644,81 @@ export class ManageShareModal extends Modal {
     }
   }
 
+  private isFolderRelPath(relPath: string): boolean {
+    if (relPath === ".") return this.session.config.type === "folder";
+    const abs = this.app.vault.getAbstractFileByPath(this.session.resolveVaultPath(relPath));
+    return abs instanceof TFolder;
+  }
+
   private renderMemberAccessPanel(container: HTMLElement, targetId: string, myPubKeyId: string) {
     const member = this.session.ledger.getMember(targetId);
     if (!member) return;
 
     const panel = container.createDiv({ cls: "p2p-access-panel" });
-    const localAlias = this.plugin.settings.contacts.find((c) => c.pubKeyId === targetId)?.name;
-    panel.createEl("h4", { text: `Access List: ${localAlias || member.name}` });
+    const canManage = this.session.ledger.canManage(myPubKeyId, targetId);
+    const isActive = this.session.ledger.isActiveMember(targetId);
 
     const rules = this.session.ledger.getExplicitRules(targetId);
     if (rules.length === 0) {
-      panel.createDiv({ text: "No folders or files granted yet.", cls: "p2p-muted" });
+      panel.createDiv({
+        text: "No access yet — grant a folder or file below.",
+        cls: "p2p-muted",
+      });
     } else {
       for (const r of rules) {
-        const line = panel.createDiv({ cls: "p2p-member-row" });
-        const pathLabel = r.scopePath === "." ? ". (Entire Share)" : r.scopePath;
+        const line = panel.createDiv({ cls: "p2p-access-rule-row" });
+        const isDir = this.isFolderRelPath(r.scopePath);
+        const pathLabel =
+          r.scopePath === "."
+            ? "Entire Share (.)"
+            : `${isDir ? "[Folder]" : "[File]"} ${r.scopePath}`;
         const eff = this.session.ledger.getEffectivePathPermission(targetId, r.scopePath);
-        const txt = line.createDiv();
-        txt.createDiv({ text: pathLabel });
-        txt.createDiv({ text: `Rule: ${r.perm.toUpperCase()} (Effective: ${eff.toUpperCase()})`, cls: "p2p-muted" });
 
-        if (this.session.ledger.canManage(myPubKeyId, targetId)) {
-          const actions = line.createDiv({ cls: "p2p-actions-row" });
+        const txt = line.createDiv();
+        txt.createDiv({ text: pathLabel, cls: "p2p-rule-path" });
+        txt.createDiv({
+          text: eff === r.perm ? `Access: ${eff.toUpperCase()}` : `Rule: ${r.perm.toUpperCase()} (capped to ${eff.toUpperCase()})`,
+          cls: "p2p-muted",
+        });
+
+        if (canManage && isActive) {
+          const actions = line.createDiv({ cls: "p2p-pill-bar" });
           const myPathPerm = this.session.ledger.getEffectivePathPermission(myPubKeyId, r.scopePath);
-          if (myPathPerm === "write") {
-            const flip = actions.createEl("button", {
-              text: r.perm === "write" ? "Set Read" : "Set Write",
-              cls: "p2p-btn-subtle",
-            });
-            flip.onclick = async () => {
-              await this.session.setPathPermission(
-                targetId,
-                r.scopePath,
-                r.perm === "write" ? "read" : "write"
-              );
-              this.render();
-            };
-          }
-          const rem = actions.createEl("button", { text: "Remove", cls: "p2p-btn-danger" });
-          rem.onclick = async () => {
+
+          const readBtn = actions.createEl("button", {
+            text: "Read",
+            cls: `p2p-pill-btn${r.perm === "read" ? " is-active" : ""}`,
+          });
+          readBtn.disabled = myPathPerm === "none";
+          readBtn.onclick = async () => {
+            await this.session.setPathPermission(targetId, r.scopePath, "read");
+            this.render();
+          };
+
+          const writeBtn = actions.createEl("button", {
+            text: "Write",
+            cls: `p2p-pill-btn${r.perm === "write" ? " is-active" : ""}`,
+          });
+          writeBtn.disabled = myPathPerm !== "write";
+          writeBtn.onclick = async () => {
+            await this.session.setPathPermission(targetId, r.scopePath, "write");
+            this.render();
+          };
+
+          const noneBtn = actions.createEl("button", {
+            text: "Block",
+            cls: `p2p-pill-btn${r.perm === "none" ? " is-active" : ""}`,
+          });
+          noneBtn.onclick = async () => {
+            await this.session.setPathPermission(targetId, r.scopePath, "none");
+            this.render();
+          };
+
+          const remBtn = actions.createEl("button", {
+            text: "Remove",
+            cls: "p2p-btn-subtle p2p-btn-muted",
+          });
+          remBtn.onclick = async () => {
             await this.session.setPathPermission(targetId, r.scopePath, "inherit");
             this.render();
           };
@@ -612,42 +726,254 @@ export class ManageShareModal extends Modal {
       }
     }
 
-    if (this.session.ledger.canManage(myPubKeyId, targetId) && this.session.ledger.isActiveMember(targetId)) {
-      const paths = this.session.getAllShareRelPaths();
-      new Setting(panel)
-        .setName("Grant Folder or File")
-        .addDropdown((d) => {
-          for (const p of paths) {
-            if (this.session.ledger.getEffectivePathPermission(myPubKeyId, p) !== "none") {
-              d.addOption(p, p === "." ? ". (Entire Share)" : p);
-            }
-          }
-          d.setValue(this.grantPathInput).onChange((v) => (this.grantPathInput = v));
-        })
-        .addDropdown((d) => {
-          const myPerm = this.session.ledger.getEffectivePathPermission(myPubKeyId, this.grantPathInput);
-          d.addOption("read", "Read");
-          if (myPerm === "write" || myPerm === "none") d.addOption("write", "Write");
-          d.addOption("none", "No Access");
-          d.setValue(this.grantPermChoice).onChange((v) => (this.grantPermChoice = v as PathPerm));
-        })
-        .addButton((b) =>
-          b
-            .setButtonText("Grant")
-            .setCta()
-            .onClick(async () => {
-              try {
-                await this.session.setPathPermission(
-                  targetId,
-                  this.grantPathInput,
-                  this.grantPermChoice
-                );
-                this.render();
-              } catch (err) {
-                new Notice(err instanceof Error ? err.message : "Cannot grant that permission.");
-              }
-            })
-        );
+    if (canManage && isActive) {
+      const allPaths = this.session
+        .getAllShareRelPaths()
+        .filter((p) => this.session.ledger.getEffectivePathPermission(myPubKeyId, p) !== "none");
+
+      // Sort folders before files
+      allPaths.sort((a, b) => {
+        if (a === ".") return -1;
+        if (b === ".") return 1;
+        const aDir = this.isFolderRelPath(a);
+        const bDir = this.isFolderRelPath(b);
+        if (aDir !== bDir) return aDir ? -1 : 1;
+        return a.localeCompare(b);
+      });
+
+      if (allPaths.length > 0 && !allPaths.includes(this.grantPathInput)) {
+        this.grantPathInput = allPaths[0];
+      }
+
+      const grantBox = panel.createDiv({ cls: "p2p-grant-box" });
+      grantBox.createDiv({ text: "Grant Folder or File", cls: "p2p-section-header" });
+
+      const controlsRow = grantBox.createDiv({ cls: "p2p-grant-controls" });
+      const pathSelect = controlsRow.createEl("select", { cls: "dropdown p2p-grant-select" });
+      for (const p of allPaths) {
+        const label =
+          p === "."
+            ? "Entire Share (.)"
+            : `${this.isFolderRelPath(p) ? "[Folder]" : "[File]"} ${p}`;
+        const opt = pathSelect.createEl("option", { value: p, text: label });
+        if (p === this.grantPathInput) opt.selected = true;
+      }
+
+      const permSelect = controlsRow.createEl("select", { cls: "dropdown" });
+      const syncPermOptions = () => {
+        permSelect.empty();
+        const myPerm = this.session.ledger.getEffectivePathPermission(myPubKeyId, this.grantPathInput);
+        if (myPerm === "read" || myPerm === "write") {
+          permSelect.createEl("option", { value: "read", text: "Read" });
+        }
+        if (myPerm === "write") {
+          permSelect.createEl("option", { value: "write", text: "Write" });
+        }
+        permSelect.createEl("option", { value: "none", text: "No Access" });
+        if (this.grantPermChoice === "write" && myPerm !== "write") {
+          this.grantPermChoice = "read";
+        }
+        permSelect.value = this.grantPermChoice;
+      };
+      syncPermOptions();
+
+      pathSelect.onchange = () => {
+        this.grantPathInput = pathSelect.value;
+        syncPermOptions();
+      };
+      permSelect.onchange = () => {
+        this.grantPermChoice = permSelect.value as PathPerm;
+      };
+
+      const grantBtn = controlsRow.createEl("button", { text: "Grant", cls: "mod-cta" });
+      grantBtn.onclick = async () => {
+        try {
+          await this.session.setPathPermission(
+            targetId,
+            this.grantPathInput,
+            this.grantPermChoice
+          );
+          this.render();
+        } catch (err) {
+          new Notice(err instanceof Error ? err.message : "Cannot grant that permission.");
+        }
+      };
     }
+  }
+
+  private renderFoldersTab(contentEl: HTMLElement, myPubKeyId: string) {
+    const search = contentEl.createEl("input", {
+      type: "text",
+      value: this.pathFilter,
+      placeholder: "Filter folders or files...",
+      cls: "p2p-search-input",
+    });
+    search.oninput = () => {
+      this.pathFilter = search.value;
+      this.render();
+    };
+
+    const q = this.pathFilter.trim().toLowerCase();
+    const paths = this.session
+      .getAllShareRelPaths()
+      .filter((p) => {
+        if (this.session.ledger.getEffectivePathPermission(myPubKeyId, p) === "none") return false;
+        if (!q) return true;
+        return p.toLowerCase().includes(q) || (p === "." && "entire share root".includes(q));
+      })
+      .sort((a, b) => {
+        if (a === ".") return -1;
+        if (b === ".") return 1;
+        const aDir = this.isFolderRelPath(a);
+        const bDir = this.isFolderRelPath(b);
+        if (aDir !== bDir) return aDir ? -1 : 1;
+        return a.localeCompare(b);
+      });
+
+    const list = contentEl.createDiv({ cls: "p2p-perm-list" });
+    list.style.marginTop = "8px";
+    if (paths.length === 0) {
+      list.createDiv({ text: "No matching folders or files.", cls: "p2p-muted" });
+      return;
+    }
+
+    const activeMembers = this.session.ledger
+      .getMembers()
+      .filter((m) => this.session.ledger.isActiveMember(m.pubKeyId) && m.pubKeyId !== this.session.config.ownerPubKeyId);
+
+    for (const relPath of paths) {
+      const row = list.createDiv({ cls: "p2p-folder-row" });
+      const isDir = this.isFolderRelPath(relPath);
+      const left = row.createDiv();
+      left.createDiv({
+        text: relPath === "." ? "Entire Share (.)" : `${isDir ? "[Folder]" : "[File]"} ${relPath}`,
+        cls: "p2p-rule-path",
+      });
+
+      const withAccess = activeMembers.filter(
+        (m) => this.session.ledger.getEffectivePathPermission(m.pubKeyId, relPath) !== "none"
+      ).length;
+      left.createDiv({
+        text: `${withAccess} of ${activeMembers.length} member(s) have access`,
+        cls: "p2p-muted",
+      });
+
+      const editBtn = row.createEl("button", { text: "Permissions", cls: "p2p-btn-subtle" });
+      editBtn.onclick = () => {
+        this.close();
+        new PathPermissionsModal(this.app, this.plugin, this.session, relPath).open();
+      };
+    }
+  }
+
+  private renderAddMemberTab(contentEl: HTMLElement) {
+    const contacts = this.plugin.settings.contacts;
+    contentEl.createDiv({
+      text: "New members start with No Access until you grant them folders or files.",
+      cls: "p2p-muted",
+    });
+
+    if (contacts.length > 0) {
+      const modeBar = contentEl.createDiv({ cls: "p2p-pill-bar" });
+      modeBar.style.marginTop = "10px";
+
+      const fromContactsBtn = modeBar.createEl("button", {
+        text: `Saved Contacts (${contacts.length})`,
+        cls: `p2p-pill-btn${this.addMode === "contacts" ? " is-active" : ""}`,
+      });
+      fromContactsBtn.onclick = () => {
+        this.addMode = "contacts";
+        this.render();
+      };
+
+      const pasteBtn = modeBar.createEl("button", {
+        text: "Paste New Key",
+        cls: `p2p-pill-btn${this.addMode === "paste" ? " is-active" : ""}`,
+      });
+      pasteBtn.onclick = () => {
+        this.addMode = "paste";
+        this.render();
+      };
+    }
+
+    if (this.addMode === "contacts" && contacts.length > 0) {
+      const list = contentEl.createDiv({ cls: "p2p-perm-list" });
+      list.style.marginTop = "10px";
+      for (const c of contacts) {
+        const already = this.session.ledger.isActiveMember(c.pubKeyId);
+        const row = list.createDiv({ cls: "p2p-folder-row" });
+        const info = row.createDiv();
+        info.createDiv({ text: c.name, cls: "p2p-rule-path" });
+        info.createDiv({ text: `Key: ${c.pubKeyId.slice(0, 12)}...`, cls: "p2p-muted" });
+
+        const btn = row.createEl("button", {
+          text: already ? "Already Added" : "Add",
+          cls: already ? "p2p-btn-subtle" : "mod-cta p2p-btn-subtle",
+        });
+        btn.disabled = already;
+        btn.onclick = async () => {
+          const bundle = {
+            v: 1 as const,
+            pubKeyId: c.pubKeyId,
+            name: c.name,
+            signingPublicJwk: c.signingPublicJwk,
+            ecdhPublicJwk: c.ecdhPublicJwk,
+          };
+          await this.session.addMemberByKey(bundle, c.name);
+          await this.plugin.queueOfferForPeer(this.session, bundle);
+          this.selectedMemberId = bundle.pubKeyId;
+          this.activeTab = "members";
+          new Notice(`Added ${c.name}. Choose folders/files to grant them.`);
+          this.render();
+        };
+      }
+      return;
+    }
+
+    // Paste New Key form
+    new Setting(contentEl)
+      .setName("Friend's Public Key")
+      .addTextArea((t) =>
+        t
+          .setPlaceholder("p2p-key:...")
+          .setValue(this.pastedKey)
+          .onChange((v) => (this.pastedKey = v.trim()))
+      );
+
+    new Setting(contentEl)
+      .setName("Nickname (optional)")
+      .addText((t) =>
+        t
+          .setPlaceholder("Use name from key")
+          .setValue(this.customNickname)
+          .onChange((v) => (this.customNickname = v.trim()))
+      );
+
+    new Setting(contentEl)
+      .setName("Save to Contacts")
+      .addToggle((t) => t.setValue(this.saveToContacts).onChange((v) => (this.saveToContacts = v)))
+      .addButton((b) =>
+        b
+          .setButtonText("Add Member")
+          .setCta()
+          .onClick(async () => {
+            try {
+              const bundle = decodeKeyBundle(this.pastedKey);
+              if (this.saveToContacts) {
+                await this.plugin.saveContact(bundle, this.customNickname);
+              }
+              await this.session.addMemberByKey(bundle, this.customNickname);
+              await this.plugin.queueOfferForPeer(this.session, bundle);
+              this.selectedMemberId = bundle.pubKeyId;
+              this.activeTab = "members";
+              new Notice(`Added ${this.customNickname || bundle.name}. Choose folders/files to grant them.`);
+              this.pastedKey = "";
+              this.customNickname = "";
+              this.render();
+            } catch (err) {
+              new Notice(err instanceof Error ? err.message : "Invalid public key.");
+            }
+          })
+      );
   }
 }
