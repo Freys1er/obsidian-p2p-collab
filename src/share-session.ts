@@ -15,10 +15,16 @@ import {
   verifyText,
   wrapCekForPeer,
 } from "./crypto";
-import { PermissionLedger, signLedgerOp } from "./ledger";
+import {
+  MANIFEST_SCOPE,
+  PermissionLedger,
+  normalizeScopePath,
+  signLedgerOp,
+} from "./ledger";
 import type {
-  EffectivePermissions,
+  ExplicitPathRule,
   LedgerOp,
+  PathPerm,
   ShareConfig,
   StoredIdentity,
   TransferItem,
@@ -112,8 +118,7 @@ export class ShareSession {
   private lastSyncedBlobSha = new Map<string, string>();
 
   private room: WebRTCRoom | null = null;
-  private cekRaw: Uint8Array | null = null;
-  private cekEpoch = 0;
+  private scopeKeys = new Map<string, { epoch: number; keyRaw: Uint8Array }>();
   private writingPaths = new Set<string>();
   private diskFlushTimers = new Map<string, number>();
   private started = false;
@@ -143,12 +148,21 @@ export class ShareSession {
     return this.peerCount;
   }
 
-  public getMyPermissions(): EffectivePermissions {
-    return this.ledger.getEffectivePermissions(this.identity.pubKeyId);
+  public isOwner(): boolean {
+    return this.config.ownerPubKeyId === this.identity.pubKeyId;
   }
 
-  public getMyRoleLabel(): string {
-    return this.ledger.formatRoleLabel(this.identity.pubKeyId);
+  public getAllShareRelPaths(): string[] {
+    const out = new Set<string>(["."]);
+    for (const [relPath, meta] of this.filesMap.entries()) {
+      if (meta.deleted) continue;
+      out.add(relPath);
+      const parts = relPath.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        out.add(parts.slice(0, i).join("/"));
+      }
+    }
+    return Array.from(out).sort((a, b) => a.localeCompare(b));
   }
 
   public getShareCode(): string {
@@ -189,7 +203,7 @@ export class ShareSession {
     }
     await this.ledger.mergeOps(existingOps);
 
-    if (this.config.ownerPubKeyId === this.identity.pubKeyId && this.ledger.getOps().length === 0) {
+    if (this.isOwner() && this.ledger.getOps().length === 0) {
       const initOp = await signLedgerOp(this.identity.signingPrivateJwk, {
         opId: crypto.randomUUID(),
         seq: 1,
@@ -203,27 +217,34 @@ export class ShareSession {
       await this.appendLedgerOp(initOp);
     }
 
-    if (this.config.ownerCekB64) {
-      this.cekRaw = base64ToUint8(this.config.ownerCekB64);
-      this.cekEpoch = 1;
+    if (this.config.ownerScopeKeys) {
+      for (const [scope, entry] of Object.entries(this.config.ownerScopeKeys)) {
+        this.scopeKeys.set(scope, { epoch: entry.epoch, keyRaw: base64ToUint8(entry.keyB64) });
+      }
     }
-    await this.tryUnwrapMyKey();
 
-    if (!this.cekRaw && this.config.ownerPubKeyId === this.identity.pubKeyId) {
-      const fresh = await generateRawCek();
-      this.cekRaw = fresh;
-      this.cekEpoch = this.ledger.getEpoch();
-      this.config.ownerCekB64 = uint8ToBase64(fresh);
-      await this.onSaveConfig();
+    await this.unwrapMyScopeKeys();
+
+    if (this.isOwner()) {
+      if (!this.scopeKeys.has(MANIFEST_SCOPE)) {
+        await this.ensureOwnerScopeKey(MANIFEST_SCOPE);
+      }
+      if (!this.scopeKeys.has(".")) {
+        await this.ensureOwnerScopeKey(".");
+      }
     }
 
     for (const [relPath, meta] of this.filesMap.entries()) {
-      if (!meta.deleted && (meta.kind ?? "crdt") === "crdt") {
+      if (
+        !meta.deleted &&
+        (meta.kind ?? "crdt") === "crdt" &&
+        this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "none"
+      ) {
         await this.ensureNoteDoc(meta.docId, relPath, true);
       }
     }
 
-    if (this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) {
+    if (this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
       await this.scanLocalDiskOnStartup();
     }
 
@@ -233,13 +254,27 @@ export class ShareSession {
 
     this.metaDoc.on("update", (update: Uint8Array, origin: unknown) => {
       if (origin === "remote") return;
-      void this.sendDocUpdateOrChunks(META_DOC_ID, "Manifest", update);
+      void this.sendDocUpdateOrChunks(META_DOC_ID, "Manifest", MANIFEST_SCOPE, update);
     });
 
     if (this.config.enabled) {
       this.connectRoom();
     }
     this.onUiUpdate();
+  }
+
+  private async ensureOwnerScopeKey(scopePath: string): Promise<Uint8Array> {
+    const existing = this.scopeKeys.get(scopePath);
+    if (existing) return existing.keyRaw;
+    const keyRaw = await generateRawCek();
+    const epoch = 1;
+    this.scopeKeys.set(scopePath, { epoch, keyRaw });
+    if (this.isOwner()) {
+      this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+      this.config.ownerScopeKeys[scopePath] = { epoch, keyB64: uint8ToBase64(keyRaw) };
+      await this.onSaveConfig();
+    }
+    return keyRaw;
   }
 
   private connectRoom() {
@@ -274,26 +309,40 @@ export class ShareSession {
     );
   }
 
-  private async tryUnwrapMyKey(): Promise<boolean> {
-    if (!this.ledger.isAuthorizedReader(this.identity.pubKeyId)) {
-      if (this.config.ownerPubKeyId !== this.identity.pubKeyId) {
-        this.cekRaw = null;
+  private async unwrapMyScopeKeys(): Promise<boolean> {
+    let unlockedNew = false;
+    const wrappedMap = this.ledger.getWrappedScopeKeysFor(this.identity.pubKeyId);
+
+    for (const [scopePath, wrapped] of wrappedMap.entries()) {
+      if (scopePath !== MANIFEST_SCOPE) {
+        const perm = this.ledger.getEffectivePathPermission(this.identity.pubKeyId, scopePath);
+        if (perm === "none") {
+          this.scopeKeys.delete(scopePath);
+          continue;
+        }
+      } else if (!this.ledger.isActiveMember(this.identity.pubKeyId)) {
+        this.scopeKeys.delete(MANIFEST_SCOPE);
+        continue;
       }
-      return false;
-    }
-    const wrapped = this.ledger.getWrappedKeyFor(this.identity.pubKeyId);
-    if (!wrapped || wrapped.epoch <= this.cekEpoch) return false;
-    try {
-      this.cekRaw = await unwrapCekFromPeer(this.identity.ecdhPrivateJwk, wrapped.wrappedCek);
-      this.cekEpoch = wrapped.epoch;
-      if (this.config.ownerPubKeyId === this.identity.pubKeyId) {
-        this.config.ownerCekB64 = uint8ToBase64(this.cekRaw);
-        await this.onSaveConfig();
+
+      const current = this.scopeKeys.get(scopePath);
+      if (!current || wrapped.epoch > current.epoch) {
+        try {
+          const keyRaw = await unwrapCekFromPeer(this.identity.ecdhPrivateJwk, wrapped.wrappedKey);
+          this.scopeKeys.set(scopePath, { epoch: wrapped.epoch, keyRaw });
+          if (this.isOwner()) {
+            this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+            this.config.ownerScopeKeys[scopePath] = {
+              epoch: wrapped.epoch,
+              keyB64: uint8ToBase64(keyRaw),
+            };
+            await this.onSaveConfig();
+          }
+          unlockedNew = true;
+        } catch {}
       }
-      return true;
-    } catch {
-      return false;
     }
+    return unlockedNew;
   }
 
   private async appendLedgerOp(op: LedgerOp) {
@@ -303,130 +352,154 @@ export class ShareSession {
     }
   }
 
-  public async addMemberByKey(
-    bundle: UserKeyBundle,
-    canWrite: boolean,
-    canShare: boolean,
-    customName?: string
-  ) {
-    const myPerms = this.getMyPermissions();
-    if (!myPerms.canShare || !this.cekRaw) {
-      throw new Error("You do not have permission to share or manage members.");
+  /** Adds a user under you with NO folder/file permissions yet */
+  public async addMemberByKey(bundle: UserKeyBundle, customName?: string) {
+    if (!this.ledger.isActiveMember(this.identity.pubKeyId)) {
+      throw new Error("You are not an active member of this share.");
     }
     if (bundle.pubKeyId === this.identity.pubKeyId) {
       throw new Error("You are already a member.");
     }
+    const manifestKey = this.scopeKeys.get(MANIFEST_SCOPE)?.keyRaw;
+    if (!manifestKey) {
+      throw new Error("Share manifest key not available yet.");
+    }
 
-    const effectiveWrite = canWrite && myPerms.canWrite;
-    const effectiveShare = canShare && myPerms.canShare;
-
-    const wrappedCek = await wrapCekForPeer(
-      this.identity.ecdhPrivateJwk,
-      this.identity.ecdhPublicJwk,
-      bundle.ecdhPublicJwk,
-      this.cekRaw
-    );
-    const op = await signLedgerOp(this.identity.signingPrivateJwk, {
+    const addOp = await signLedgerOp(this.identity.signingPrivateJwk, {
       opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
-      op: "grant",
+      op: "add_member",
       targetPubKeyId: bundle.pubKeyId,
       targetSigningJwk: bundle.signingPublicJwk,
       targetEcdhJwk: bundle.ecdhPublicJwk,
       targetName: customName?.trim() || bundle.name || "Peer",
       parentPubKeyId: this.identity.pubKeyId,
-      canWrite: effectiveWrite,
-      canShare: effectiveShare,
-      epoch: this.ledger.getEpoch(),
-      wrappedCek,
       ts: Date.now(),
       actorPubKeyId: this.identity.pubKeyId,
     });
-    await this.appendLedgerOp(op);
-    this.room?.broadcast({ kind: "ledger_ops", ops: [op] });
-    this.onUiUpdate();
-  }
 
-  public async changeMemberPermissions(
-    targetPubKeyId: string,
-    canWrite: boolean,
-    canShare: boolean
-  ) {
-    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId) || !this.cekRaw) return;
-    const member = this.ledger.getMembers().find((m) => m.pubKeyId === targetPubKeyId);
-    if (!member) return;
-
-    const myPerms = this.getMyPermissions();
-    const effectiveWrite = canWrite && myPerms.canWrite;
-    const effectiveShare = canShare && myPerms.canShare;
-
-    const wrappedCek = await wrapCekForPeer(
+    const wrappedManifest = await wrapCekForPeer(
       this.identity.ecdhPrivateJwk,
       this.identity.ecdhPublicJwk,
-      member.ecdhJwk,
-      this.cekRaw
+      bundle.ecdhPublicJwk,
+      manifestKey
     );
-    const op = await signLedgerOp(this.identity.signingPrivateJwk, {
+    const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
       opId: crypto.randomUUID(),
-      seq: this.ledger.getNextSeq(),
-      op: "grant",
-      targetPubKeyId: member.pubKeyId,
-      targetSigningJwk: member.signingJwk,
-      targetEcdhJwk: member.ecdhJwk,
-      targetName: member.name,
-      parentPubKeyId: member.parentPubKeyId,
-      canWrite: effectiveWrite,
-      canShare: effectiveShare,
-      epoch: this.ledger.getEpoch(),
-      wrappedCek,
+      seq: this.ledger.getNextSeq() + 1,
+      op: "wrap_scope_key",
+      targetPubKeyId: bundle.pubKeyId,
+      scopePath: MANIFEST_SCOPE,
+      epoch: this.ledger.getScopeEpoch(MANIFEST_SCOPE),
+      wrappedKey: wrappedManifest,
       ts: Date.now(),
       actorPubKeyId: this.identity.pubKeyId,
     });
-    await this.appendLedgerOp(op);
-    this.room?.broadcast({ kind: "ledger_ops", ops: [op] });
+
+    await this.appendLedgerOp(addOp);
+    await this.appendLedgerOp(wrapOp);
+    this.room?.broadcast({ kind: "ledger_ops", ops: [addOp, wrapOp] });
     this.onUiUpdate();
   }
 
-  public async revokeMember(targetPubKeyId: string) {
-    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) return;
+  public async setPathPermission(
+    targetPubKeyId: string,
+    rawScopePath: string,
+    rule: ExplicitPathRule
+  ) {
+    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) {
+      throw new Error("You cannot manage this member.");
+    }
+    const scopePath = normalizeScopePath(rawScopePath);
+    const myPerm = this.ledger.getEffectivePathPermission(this.identity.pubKeyId, scopePath);
+    if (rule === "write" && myPerm !== "write") {
+      throw new Error("You need Write access on this path to grant Write.");
+    }
+    if (rule === "read" && myPerm === "none") {
+      throw new Error("You do not have access to this path.");
+    }
 
-    const nextEpoch = this.ledger.getEpoch() + 1;
-    const revokeOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+    const permOp = await signLedgerOp(this.identity.signingPrivateJwk, {
       opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
-      op: "revoke",
+      op: "set_path_perm",
       targetPubKeyId,
-      epoch: nextEpoch,
+      scopePath,
+      rule,
       ts: Date.now(),
       actorPubKeyId: this.identity.pubKeyId,
     });
-    await this.appendLedgerOp(revokeOp);
+    await this.appendLedgerOp(permOp);
 
-    const freshCek = await generateRawCek();
-    this.cekRaw = freshCek;
-    this.cekEpoch = nextEpoch;
-    if (this.config.ownerPubKeyId === this.identity.pubKeyId) {
-      this.config.ownerCekB64 = uint8ToBase64(freshCek);
-      await this.onSaveConfig();
+    const opsToSend: LedgerOp[] = [permOp];
+
+    // If granting read/write, ensure scopePath has a dedicated key wrapped for all authorized members
+    // If setting "none" (restricting), rotate scopePath key excluding unauthorized peers
+    const isRestricting = rule === "none" || rule === "inherit";
+    const newEpoch = isRestricting
+      ? this.ledger.getScopeEpoch(scopePath) + 1
+      : this.ledger.getScopeEpoch(scopePath);
+
+    let scopeKey = this.scopeKeys.get(scopePath)?.keyRaw;
+    if (!scopeKey || isRestricting) {
+      scopeKey = await generateRawCek();
+      this.scopeKeys.set(scopePath, { epoch: newEpoch, keyRaw: scopeKey });
+      if (this.isOwner()) {
+        this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+        this.config.ownerScopeKeys[scopePath] = {
+          epoch: newEpoch,
+          keyB64: uint8ToBase64(scopeKey),
+        };
+        await this.onSaveConfig();
+      }
     }
 
-    const opsToSend: LedgerOp[] = [revokeOp];
     for (const m of this.ledger.getMembers()) {
       if (m.pubKeyId === this.identity.pubKeyId) continue;
-      if (!this.ledger.isAuthorizedReader(m.pubKeyId)) continue;
-      const wrappedCek = await wrapCekForPeer(
+      if (this.ledger.getEffectivePathPermission(m.pubKeyId, scopePath) === "none") continue;
+      const wrappedKey = await wrapCekForPeer(
         this.identity.ecdhPrivateJwk,
         this.identity.ecdhPublicJwk,
         m.ecdhJwk,
-        freshCek
+        scopeKey
       );
       const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
         opId: crypto.randomUUID(),
         seq: this.ledger.getNextSeq(),
-        op: "wrap_key",
+        op: "wrap_scope_key",
         targetPubKeyId: m.pubKeyId,
-        epoch: nextEpoch,
-        wrappedCek,
+        scopePath,
+        epoch: newEpoch,
+        wrappedKey,
+        ts: Date.now(),
+        actorPubKeyId: this.identity.pubKeyId,
+      });
+      await this.appendLedgerOp(wrapOp);
+      opsToSend.push(wrapOp);
+    }
+
+    // Also ensure target receives any deeper child scopeKeys they now inherit access to
+    for (const existingScope of this.ledger.getDefinedScopes()) {
+      if (existingScope === scopePath) continue;
+      const childKey = this.scopeKeys.get(existingScope)?.keyRaw;
+      if (!childKey) continue;
+      if (this.ledger.getEffectivePathPermission(targetPubKeyId, existingScope) === "none") continue;
+      const targetMember = this.ledger.getMember(targetPubKeyId);
+      if (!targetMember) continue;
+      const wrappedKey = await wrapCekForPeer(
+        this.identity.ecdhPrivateJwk,
+        this.identity.ecdhPublicJwk,
+        targetMember.ecdhJwk,
+        childKey
+      );
+      const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+        opId: crypto.randomUUID(),
+        seq: this.ledger.getNextSeq(),
+        op: "wrap_scope_key",
+        targetPubKeyId,
+        scopePath: existingScope,
+        epoch: this.ledger.getScopeEpoch(existingScope),
+        wrappedKey,
         ts: Date.now(),
         actorPubKeyId: this.identity.pubKeyId,
       });
@@ -435,12 +508,94 @@ export class ShareSession {
     }
 
     this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
+    this.onUiUpdate();
+  }
+
+  public async revokeMember(targetPubKeyId: string) {
+    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) return;
+
+    const revokeOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+      opId: crypto.randomUUID(),
+      seq: this.ledger.getNextSeq(),
+      op: "revoke",
+      targetPubKeyId,
+      ts: Date.now(),
+      actorPubKeyId: this.identity.pubKeyId,
+    });
+    await this.appendLedgerOp(revokeOp);
+
+    const opsToSend: LedgerOp[] = [revokeOp];
+    const scopesToRotate = Array.from(this.scopeKeys.keys());
+
+    for (const scopePath of scopesToRotate) {
+      if (scopePath !== MANIFEST_SCOPE && this.ledger.getEffectivePathPermission(this.identity.pubKeyId, scopePath) === "none") {
+        continue;
+      }
+      const nextEpoch = this.ledger.getScopeEpoch(scopePath) + 1;
+      const freshKey = await generateRawCek();
+      this.scopeKeys.set(scopePath, { epoch: nextEpoch, keyRaw: freshKey });
+      if (this.isOwner()) {
+        this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+        this.config.ownerScopeKeys[scopePath] = {
+          epoch: nextEpoch,
+          keyB64: uint8ToBase64(freshKey),
+        };
+      }
+
+      for (const m of this.ledger.getMembers()) {
+        if (m.pubKeyId === this.identity.pubKeyId) continue;
+        const allowed =
+          scopePath === MANIFEST_SCOPE
+            ? this.ledger.isActiveMember(m.pubKeyId)
+            : this.ledger.getEffectivePathPermission(m.pubKeyId, scopePath) !== "none";
+        if (!allowed) continue;
+
+        const wrappedKey = await wrapCekForPeer(
+          this.identity.ecdhPrivateJwk,
+          this.identity.ecdhPublicJwk,
+          m.ecdhJwk,
+          freshKey
+        );
+        const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+          opId: crypto.randomUUID(),
+          seq: this.ledger.getNextSeq(),
+          op: "wrap_scope_key",
+          targetPubKeyId: m.pubKeyId,
+          scopePath,
+          epoch: nextEpoch,
+          wrappedKey,
+          ts: Date.now(),
+          actorPubKeyId: this.identity.pubKeyId,
+        });
+        await this.appendLedgerOp(wrapOp);
+        opsToSend.push(wrapOp);
+      }
+    }
+
+    if (this.isOwner()) await this.onSaveConfig();
+    this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
     for (const m of this.ledger.getMembers()) {
-      if (!this.ledger.isAuthorizedReader(m.pubKeyId)) {
+      if (!this.ledger.isActiveMember(m.pubKeyId)) {
         this.room?.disconnectPubKey(m.pubKeyId);
       }
     }
     this.onUiUpdate();
+  }
+
+  private getKeyForScope(scopePath: string): Uint8Array | null {
+    return this.scopeKeys.get(scopePath)?.keyRaw ?? null;
+  }
+
+  private getKeyAndScopeForRelPath(relPath: string): { scopePath: string; keyRaw: Uint8Array } | null {
+    const scopePath = this.ledger.getEncryptionScopeFor(relPath);
+    const keyRaw = this.scopeKeys.get(scopePath)?.keyRaw;
+    if (keyRaw) return { scopePath, keyRaw };
+    // Fallback to parent scope if local peer hasn't rotated yet
+    const rootKey = this.scopeKeys.get(".")?.keyRaw;
+    if (rootKey && this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "none") {
+      return { scopePath: ".", keyRaw: rootKey };
+    }
+    return null;
   }
 
   private async handleWireMessage(remotePeerId: string, msg: RoomWireMessage) {
@@ -452,36 +607,42 @@ export class ShareSession {
         for (const op of msg.ops) {
           this.ledgerArray.push([JSON.stringify(op)]);
         }
-        const hadCek = this.cekRaw !== null;
-        await this.tryUnwrapMyKey();
-        if (!hadCek && this.cekRaw) {
-          new Notice(`P2P: Unlocked "${this.config.name}" (${this.getMyRoleLabel()})`);
+        const unlocked = await this.unwrapMyScopeKeys();
+        if (unlocked) {
           this.requestAllDocSyncs(remotePeerId);
           this.broadcastAllAwareness(remotePeerId);
-          void this.reconcileManifestToDisk(remotePeerId);
         }
-        if (!this.ledger.isAuthorizedReader(this.identity.pubKeyId) && this.config.ownerPubKeyId !== this.identity.pubKeyId) {
-          this.cekRaw = null;
-          new Notice(`P2P: Access to "${this.config.name}" was revoked or not yet granted.`);
-        }
+        await this.reconcileManifestToDisk(remotePeerId);
         this.onUiUpdate();
       }
       return;
     }
 
-    if (!this.cekRaw) return;
+    const remotePubKeyId = this.room?.getPeerPubKeyId(remotePeerId);
 
     if (msg.kind === "doc_sync_req") {
-      const doc = msg.docId === META_DOC_ID ? this.metaDoc : this.noteDocs.get(msg.docId)?.doc;
-      if (!doc) return;
-      const sv = base64ToUint8(msg.svB64);
-      const diff = Y.encodeStateAsUpdate(doc, sv);
-      if (diff.length > 2 && this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) {
-        const relPath =
-          msg.docId === META_DOC_ID
-            ? "Manifest"
-            : this.findRelPathByDocId(msg.docId) ?? msg.docId;
-        await this.sendDocUpdateOrChunks(msg.docId, relPath, diff, remotePeerId, true);
+      if (msg.docId === META_DOC_ID) {
+        if (remotePubKeyId && !this.ledger.isActiveMember(remotePubKeyId)) return;
+        const diff = Y.encodeStateAsUpdate(this.metaDoc, base64ToUint8(msg.svB64));
+        if (diff.length > 2 && this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
+          await this.sendDocUpdateOrChunks(META_DOC_ID, "Manifest", MANIFEST_SCOPE, diff, remotePeerId, true);
+        }
+        return;
+      }
+
+      const relPath = this.findRelPathByDocId(msg.docId);
+      const entry = this.noteDocs.get(msg.docId);
+      if (!entry || !relPath) return;
+      if (remotePubKeyId && this.ledger.getEffectivePathPermission(remotePubKeyId, relPath) === "none") {
+        return;
+      }
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "write") {
+        return;
+      }
+      const diff = Y.encodeStateAsUpdate(entry.doc, base64ToUint8(msg.svB64));
+      if (diff.length > 2) {
+        const scopePath = this.ledger.getEncryptionScopeFor(relPath);
+        await this.sendDocUpdateOrChunks(msg.docId, relPath, scopePath, diff, remotePeerId, true);
       }
       return;
     }
@@ -491,6 +652,7 @@ export class ShareSession {
         remotePeerId,
         msg.docId,
         msg.relPath,
+        msg.scopePath,
         msg.rawBytes,
         msg.epoch,
         msg.ivB64,
@@ -544,6 +706,7 @@ export class ShareSession {
           remotePeerId,
           msg.docId,
           msg.relPath,
+          msg.scopePath,
           msg.rawBytes,
           msg.epoch,
           msg.ivB64,
@@ -557,22 +720,29 @@ export class ShareSession {
     }
 
     if (msg.kind === "blob_req") {
-      if (!this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
+      if (remotePubKeyId && this.ledger.getEffectivePathPermission(remotePubKeyId, msg.relPath) === "none") {
+        return;
+      }
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, msg.relPath) !== "write") {
+        return;
+      }
       await this.sendBlobToPeer(remotePeerId, msg.relPath, msg.sha256);
       return;
     }
 
     if (msg.kind === "blob_chunk") {
-      if (!this.ledger.isAuthorizedWriter(msg.authorPubKeyId)) return;
+      if (this.ledger.getEffectivePathPermission(msg.authorPubKeyId, msg.relPath) !== "write") return;
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, msg.relPath) === "none") return;
+
       const signingJwk = this.ledger.getSigningJwk(msg.authorPubKeyId);
-      if (!signingJwk) return;
+      const keyRaw = this.getKeyForScope(msg.scopePath);
+      if (!signingJwk || !keyRaw) return;
 
       const sigPayload = `blob:${msg.sha256}:${msg.index}:${msg.totalChunks}:${msg.ivB64}:${msg.ciphertextB64}`;
-      const ok = await verifyText(signingJwk, msg.sig, sigPayload);
-      if (!ok) return;
+      if (!(await verifyText(signingJwk, msg.sig, sigPayload))) return;
 
       try {
-        const plainChunk = await decryptBytes(this.cekRaw, msg.ivB64, msg.ciphertextB64);
+        const plainChunk = await decryptBytes(keyRaw, msg.ivB64, msg.ciphertextB64);
         let acc = this.incomingBlobChunks.get(msg.transferId);
         if (!acc) {
           acc = {
@@ -625,9 +795,10 @@ export class ShareSession {
 
     if (msg.kind === "awareness") {
       const entry = this.noteDocs.get(msg.docId);
-      if (!entry) return;
+      const keyRaw = this.getKeyForScope(msg.scopePath);
+      if (!entry || !keyRaw) return;
       try {
-        const update = await decryptBytes(this.cekRaw, msg.ivB64, msg.ciphertextB64);
+        const update = await decryptBytes(keyRaw, msg.ivB64, msg.ciphertextB64);
         awarenessProtocol.applyAwarenessUpdate(entry.awareness, update, "remote");
       } catch {}
     }
@@ -637,6 +808,7 @@ export class ShareSession {
     _remotePeerId: string,
     docId: string,
     relPath: string,
+    scopePath: string,
     rawBytes: number,
     epoch: number,
     ivB64: string,
@@ -645,21 +817,27 @@ export class ShareSession {
     sig: string,
     existingTransferId?: string
   ) {
-    if (!this.cekRaw || !this.ledger.isAuthorizedWriter(authorPubKeyId)) return;
-    const signingJwk = this.ledger.getSigningJwk(authorPubKeyId);
-    if (!signingJwk) return;
+    const actualRel = docId === META_DOC_ID ? "Manifest" : this.findRelPathByDocId(docId) ?? relPath;
+    if (docId === META_DOC_ID) {
+      if (!this.ledger.hasAnyWritePermission(authorPubKeyId)) return;
+    } else {
+      if (this.ledger.getEffectivePathPermission(authorPubKeyId, actualRel) !== "write") return;
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, actualRel) === "none") return;
+    }
 
-    const sigPayload = `${docId}:${epoch}:${ivB64}:${ciphertextB64}`;
-    const sigOk = await verifyText(signingJwk, sig, sigPayload);
-    if (!sigOk) return;
+    const signingJwk = this.ledger.getSigningJwk(authorPubKeyId);
+    const keyRaw = this.getKeyForScope(scopePath);
+    if (!signingJwk || !keyRaw) return;
+
+    const sigPayload = `${docId}:${scopePath}:${epoch}:${ivB64}:${ciphertextB64}`;
+    if (!(await verifyText(signingJwk, sig, sigPayload))) return;
 
     try {
-      const update = await decryptBytes(this.cekRaw, ivB64, ciphertextB64);
+      const update = await decryptBytes(keyRaw, ivB64, ciphertextB64);
       if (docId === META_DOC_ID) {
         Y.applyUpdate(this.metaDoc, update, "remote");
         await this.reconcileManifestToDisk();
       } else {
-        const actualRel = this.findRelPathByDocId(docId) ?? relPath;
         const entry = await this.ensureNoteDoc(docId, actualRel, true);
         Y.applyUpdate(entry.doc, update, "remote");
 
@@ -693,16 +871,19 @@ export class ShareSession {
   }
 
   private broadcastAwarenessForDoc(docId: string, remotePeerId?: string) {
-    if (!this.cekRaw || !this.room) return;
+    const relPath = this.findRelPathByDocId(docId);
+    if (!relPath || !this.room) return;
+    const keyInfo = this.getKeyAndScopeForRelPath(relPath);
     const entry = this.noteDocs.get(docId);
-    if (!entry) return;
+    if (!entry || !keyInfo) return;
     const keys = Array.from(entry.awareness.getStates().keys());
     if (keys.length === 0) return;
     const raw = awarenessProtocol.encodeAwarenessUpdate(entry.awareness, keys);
-    void encryptBytes(this.cekRaw, raw).then((enc) => {
+    void encryptBytes(keyInfo.keyRaw, raw).then((enc) => {
       const msg: RoomWireMessage = {
         kind: "awareness",
         docId,
+        scopePath: keyInfo.scopePath,
         ivB64: enc.ivB64,
         ciphertextB64: enc.ciphertextB64,
       };
@@ -715,13 +896,15 @@ export class ShareSession {
   }
 
   private requestAllDocSyncs(remotePeerId: string) {
-    if (!this.cekRaw) return;
+    if (!this.scopeKeys.has(MANIFEST_SCOPE)) return;
     this.room?.sendTo(remotePeerId, {
       kind: "doc_sync_req",
       docId: META_DOC_ID,
       svB64: uint8ToBase64(Y.encodeStateVector(this.metaDoc)),
     });
     for (const [docId, entry] of this.noteDocs.entries()) {
+      const rel = this.findRelPathByDocId(docId);
+      if (!rel || this.ledger.getEffectivePathPermission(this.identity.pubKeyId, rel) === "none") continue;
       this.pendingSyncReq.add(docId);
       this.room?.sendTo(remotePeerId, {
         kind: "doc_sync_req",
@@ -732,7 +915,7 @@ export class ShareSession {
   }
 
   private requestDocSyncFromPeers(docId: string, specificPeerId?: string) {
-    if (!this.cekRaw || !this.room) return;
+    if (!this.room) return;
     const entry = this.noteDocs.get(docId);
     if (!entry) return;
     this.pendingSyncReq.add(docId);
@@ -751,20 +934,36 @@ export class ShareSession {
   private async sendDocUpdateOrChunks(
     docId: string,
     relPath: string,
+    requestedScopePath: string,
     update: Uint8Array,
     targetPeerId?: string,
     isSyncResponse = false
   ) {
-    if (!this.cekRaw || !this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
-    const targets = targetPeerId ? [targetPeerId] : this.room?.getOpenPeerIds() ?? [];
+    const isMeta = docId === META_DOC_ID;
+    if (isMeta) {
+      if (!this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) return;
+    } else {
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "write") return;
+    }
+
+    const keyRaw = this.getKeyForScope(requestedScopePath);
+    if (!keyRaw) return;
+
+    const allTargets = targetPeerId ? [targetPeerId] : this.room?.getOpenPeerIds() ?? [];
+    const targets = allTargets.filter((pid) => {
+      const pk = this.room?.getPeerPubKeyId(pid);
+      if (!pk) return true;
+      return isMeta
+        ? this.ledger.isActiveMember(pk)
+        : this.ledger.getEffectivePathPermission(pk, relPath) !== "none";
+    });
     if (targets.length === 0) return;
 
-    const epoch = this.ledger.getEpoch();
-    const enc = await encryptBytes(this.cekRaw, update);
-    const sigPayload = `${docId}:${epoch}:${enc.ivB64}:${enc.ciphertextB64}`;
+    const epoch = this.ledger.getScopeEpoch(requestedScopePath);
+    const enc = await encryptBytes(keyRaw, update);
+    const sigPayload = `${docId}:${requestedScopePath}:${epoch}:${enc.ivB64}:${enc.ciphertextB64}`;
     const sig = await signText(this.identity.signingPrivateJwk, sigPayload);
     const rawBytes = update.length;
-    const isMeta = docId === META_DOC_ID;
     const targetLabel =
       targets.length === 1
         ? `to ${this.room?.getPeerName(targets[0]) ?? "peer"}`
@@ -775,6 +974,7 @@ export class ShareSession {
         kind: "doc_update",
         docId,
         relPath,
+        scopePath: requestedScopePath,
         rawBytes,
         epoch,
         ivB64: enc.ivB64,
@@ -811,6 +1011,7 @@ export class ShareSession {
         transferId,
         docId,
         relPath,
+        scopePath: requestedScopePath,
         rawBytes,
         epoch,
         ivB64: enc.ivB64,
@@ -841,7 +1042,10 @@ export class ShareSession {
   }
 
   private async sendBlobToPeer(remotePeerId: string, relPath: string, expectedSha: string) {
-    if (!this.cekRaw || !this.config.localPath) return;
+    if (!this.config.localPath) return;
+    const keyInfo = this.getKeyAndScopeForRelPath(relPath);
+    if (!keyInfo) return;
+
     const vaultPath = this.resolveVaultPath(relPath);
     const abs = this.app.vault.getAbstractFileByPath(vaultPath);
     if (!(abs instanceof TFile)) return;
@@ -858,7 +1062,7 @@ export class ShareSession {
     let sentBytes = 0;
     for (let i = 0; i < totalChunks; i++) {
       const slice = bytes.subarray(i * BLOB_CHUNK_BYTES, (i + 1) * BLOB_CHUNK_BYTES);
-      const enc = await encryptBytes(this.cekRaw, slice);
+      const enc = await encryptBytes(keyInfo.keyRaw, slice);
       const sigPayload = `blob:${digest}:${i}:${totalChunks}:${enc.ivB64}:${enc.ciphertextB64}`;
       const sig = await signText(this.identity.signingPrivateJwk, sigPayload);
 
@@ -866,6 +1070,7 @@ export class ShareSession {
         kind: "blob_chunk",
         transferId,
         relPath,
+        scopePath: keyInfo.scopePath,
         sha256: digest,
         totalBytes: bytes.length,
         index: i,
@@ -947,9 +1152,10 @@ export class ShareSession {
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       if (origin === "remote") return;
-      if (this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) {
-        const curRel = this.findRelPathByDocId(docId) ?? relPath;
-        void this.sendDocUpdateOrChunks(docId, curRel, update);
+      const curRel = this.findRelPathByDocId(docId) ?? relPath;
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, curRel) === "write") {
+        const scopePath = this.ledger.getEncryptionScopeFor(curRel);
+        void this.sendDocUpdateOrChunks(docId, curRel, scopePath, update);
       }
     });
 
@@ -959,13 +1165,17 @@ export class ShareSession {
         { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
         origin: unknown
       ) => {
-        if (origin === "remote" || !this.cekRaw) return;
+        if (origin === "remote") return;
+        const curRel = this.findRelPathByDocId(docId) ?? relPath;
+        const keyInfo = this.getKeyAndScopeForRelPath(curRel);
+        if (!keyInfo) return;
         const changed = added.concat(updated, removed);
         const raw = awarenessProtocol.encodeAwarenessUpdate(awareness, changed);
-        void encryptBytes(this.cekRaw, raw).then((enc) => {
+        void encryptBytes(keyInfo.keyRaw, raw).then((enc) => {
           this.room?.broadcast({
             kind: "awareness",
             docId,
+            scopePath: keyInfo.scopePath,
             ivB64: enc.ivB64,
             ciphertextB64: enc.ciphertextB64,
           });
@@ -983,21 +1193,23 @@ export class ShareSession {
     ytext: Y.Text;
     awareness: awarenessProtocol.Awareness;
     canWrite: boolean;
-    roleLabel: string;
+    permLabel: string;
   } | null> {
     if (!vaultPath.toLowerCase().endsWith(".md")) return null;
     const relPath = this.resolveRelPath(vaultPath);
     if (relPath === null) return null;
+    const perm = this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath);
+    if (perm === "none") return null;
+
     const meta = this.filesMap.get(relPath);
     if (!meta || meta.deleted || (meta.kind ?? "crdt") !== "crdt") return null;
     const entry = await this.ensureNoteDoc(meta.docId, relPath, true);
     this.broadcastAwarenessForDoc(meta.docId);
-    const perms = this.getMyPermissions();
     return {
       ytext: entry.doc.getText("content"),
       awareness: entry.awareness,
-      canWrite: perms.canWrite,
-      roleLabel: this.getMyRoleLabel(),
+      canWrite: perm === "write",
+      permLabel: perm === "write" ? "Write" : "Read-Only",
     };
   }
 
@@ -1016,6 +1228,9 @@ export class ShareSession {
     for (const file of files) {
       const relPath = this.resolveRelPath(file.path);
       if (relPath === null) continue;
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "write") {
+        continue;
+      }
       const existingMeta = this.filesMap.get(relPath);
 
       if (isCrdtExtension(file.extension)) {
@@ -1085,27 +1300,34 @@ export class ShareSession {
 
     for (const [relPath, meta] of this.filesMap.entries()) {
       const vaultPath = this.resolveVaultPath(relPath);
-      if (meta.deleted) {
+      const myPerm = this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath);
+
+      if (meta.deleted || myPerm === "none") {
         const existing = this.app.vault.getAbstractFileByPath(vaultPath);
         if (existing instanceof TFile) {
-          // If this docId was moved to a new non-deleted path, rename directly instead of trashing!
-          const movedToRel = this.findRelPathByDocId(meta.docId);
-          if (movedToRel && movedToRel !== relPath) {
-            const movedVaultPath = this.resolveVaultPath(movedToRel);
-            if (!this.app.vault.getAbstractFileByPath(movedVaultPath)) {
-              await this.ensureParentFolders(movedVaultPath);
-              this.writingPaths.add(vaultPath);
-              this.writingPaths.add(movedVaultPath);
-              try {
-                await this.app.vault.rename(existing, movedVaultPath);
-                await this.cleanupEmptyParents(existing.parent, normalizePath(this.config.localPath));
-              } finally {
-                window.setTimeout(() => {
-                  this.writingPaths.delete(vaultPath);
-                  this.writingPaths.delete(movedVaultPath);
-                }, 200);
+          if (meta.deleted) {
+            const movedToRel = this.findRelPathByDocId(meta.docId);
+            if (
+              movedToRel &&
+              movedToRel !== relPath &&
+              this.ledger.getEffectivePathPermission(this.identity.pubKeyId, movedToRel) !== "none"
+            ) {
+              const movedVaultPath = this.resolveVaultPath(movedToRel);
+              if (!this.app.vault.getAbstractFileByPath(movedVaultPath)) {
+                await this.ensureParentFolders(movedVaultPath);
+                this.writingPaths.add(vaultPath);
+                this.writingPaths.add(movedVaultPath);
+                try {
+                  await this.app.vault.rename(existing, movedVaultPath);
+                  await this.cleanupEmptyParents(existing.parent, normalizePath(this.config.localPath));
+                } finally {
+                  window.setTimeout(() => {
+                    this.writingPaths.delete(vaultPath);
+                    this.writingPaths.delete(movedVaultPath);
+                  }, 200);
+                }
+                continue;
               }
-              continue;
             }
           }
           await this.moveToSafeTrash(existing, relPath);
@@ -1137,7 +1359,7 @@ export class ShareSession {
             needsDownload = false;
           }
         }
-        if (needsDownload && !this.pendingBlobReq.has(relPath) && this.room && this.cekRaw) {
+        if (needsDownload && !this.pendingBlobReq.has(relPath) && this.room) {
           const peers = specificPeerId ? [specificPeerId] : this.room.getOpenPeerIds();
           if (peers.length > 0) {
             this.pendingBlobReq.add(relPath);
@@ -1202,6 +1424,7 @@ export class ShareSession {
 
   private async flushDocToDiskIfMounted(relPath: string, doc: Y.Doc) {
     if (!this.config.localPath) return;
+    if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) === "none") return;
     const vaultPath = this.resolveVaultPath(relPath);
     if (this.onActiveEditorCheck(vaultPath)) return;
 
@@ -1268,10 +1491,9 @@ export class ShareSession {
 
   public async handleLocalFileCreateOrModify(file: TFile) {
     if (this.writingPaths.has(file.path)) return;
-    if (!this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
-
     const relPath = this.resolveRelPath(file.path);
     if (relPath === null) return;
+    if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "write") return;
 
     if (isCrdtExtension(file.extension)) {
       const existingMeta = this.filesMap.get(relPath);
@@ -1320,9 +1542,9 @@ export class ShareSession {
 
   public async handleLocalFileDelete(filePath: string) {
     if (this.writingPaths.has(filePath)) return;
-    if (!this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
     const relPath = this.resolveRelPath(filePath);
     if (relPath === null) return;
+    if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, relPath) !== "write") return;
     const meta = this.filesMap.get(relPath);
     if (meta && !meta.deleted) {
       this.filesMap.set(relPath, { ...meta, deleted: true, updatedAt: Date.now() });
@@ -1331,12 +1553,16 @@ export class ShareSession {
 
   public async handleLocalFileRename(file: TFile, oldPath: string) {
     if (this.writingPaths.has(file.path) || this.writingPaths.has(oldPath)) return;
-    if (!this.ledger.isAuthorizedWriter(this.identity.pubKeyId)) return;
 
     const oldRel = this.resolveRelPath(oldPath);
     const newRel = this.resolveRelPath(file.path);
 
-    if (oldRel !== null && newRel !== null) {
+    if (
+      oldRel !== null &&
+      newRel !== null &&
+      this.ledger.getEffectivePathPermission(this.identity.pubKeyId, oldRel) === "write" &&
+      this.ledger.getEffectivePathPermission(this.identity.pubKeyId, newRel) === "write"
+    ) {
       const oldMeta = this.filesMap.get(oldRel);
       if (oldMeta && !oldMeta.deleted) {
         this.metaDoc.transact(() => {

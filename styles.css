@@ -321,3 +321,18 @@
   color: var(--text-muted);
   font-family: var(--font-monospace);
 }
+
+.p2p-tree-row.is-selected {
+  border-color: var(--interactive-accent);
+  background: var(--background-primary-alt);
+}
+.p2p-tree-clickable {
+  cursor: pointer;
+}
+.p2p-access-panel {
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary-alt, var(--background-secondary));
+}

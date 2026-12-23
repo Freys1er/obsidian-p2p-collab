@@ -6,12 +6,13 @@ import { yCollab } from "y-codemirror.next";
 import { encodeKeyBundle, generateIdentity } from "./crypto";
 import { InboxManager } from "./inbox";
 import { liveMouseExtension } from "./mouse-cursor";
-import { CreateShareModal } from "./modals";
+import { CreateShareModal, PathPermissionsModal } from "./modals";
 import { P2PSettingsTab } from "./settings-tab";
 import { ShareSession } from "./share-session";
 import { SharesSidebarView, VIEW_TYPE_P2P_SHARES } from "./sidebar-view";
 import {
   DEFAULT_SETTINGS,
+  KeyBackupFile,
   PluginSettings,
   ShareConfig,
   ShareType,
@@ -55,6 +56,30 @@ export default class P2PCollabPlugin extends Plugin {
 
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
+        // Check if this folder/file is inside an existing Share
+        for (const session of this.sessions.values()) {
+          const clean = normalizePath(file.path);
+          const root = normalizePath(session.config.localPath);
+          let rel: string | null = null;
+          if (clean === root) {
+            rel = ".";
+          } else {
+            rel = session.resolveRelPath(file.path);
+          }
+          if (rel !== null) {
+            const relScope = rel;
+            menu.addItem((item) => {
+              item
+                .setTitle("P2P Permissions...")
+                .setIcon("lock")
+                .onClick(() => {
+                  new PathPermissionsModal(this.app, this, session, relScope).open();
+                });
+            });
+            break;
+          }
+        }
+
         menu.addItem((item) => {
           item
             .setTitle("Share via P2P...")
@@ -105,6 +130,34 @@ export default class P2PCollabPlugin extends Plugin {
       })
     );
 
+    this.startInbox();
+
+    this.app.workspace.onLayoutReady(() => {
+      if (Platform.isMobile && this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES).length === 0) {
+        const leaf = this.app.workspace.getLeftLeaf(false);
+        if (leaf) {
+          void leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: false });
+        }
+      }
+      this.inbox?.start();
+      for (const cfg of this.settings.shares) {
+        void this.startSession(cfg);
+      }
+      void this.rebindAllEditors();
+    });
+  }
+
+  onunload() {
+    if (this.renderTimer !== null) clearTimeout(this.renderTimer);
+    this.inbox?.destroy();
+    this.inbox = null;
+    for (const s of this.sessions.values()) s.destroy();
+    this.sessions.clear();
+  }
+
+  private startInbox() {
+    this.inbox?.destroy();
+    if (!this.settings.identity) return;
     this.inbox = new InboxManager(
       () => this.settings.signalingUrl,
       this.settings.identity,
@@ -129,28 +182,49 @@ export default class P2PCollabPlugin extends Plugin {
         await this.saveSettings();
       }
     );
-
-    this.app.workspace.onLayoutReady(() => {
-      if (Platform.isMobile && this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES).length === 0) {
-        const leaf = this.app.workspace.getLeftLeaf(false);
-        if (leaf) {
-          void leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: false });
-        }
-      }
-      this.inbox?.start();
-      for (const cfg of this.settings.shares) {
-        void this.startSession(cfg);
-      }
-      void this.rebindAllEditors();
-    });
   }
 
-  onunload() {
-    if (this.renderTimer !== null) clearTimeout(this.renderTimer);
-    this.inbox?.destroy();
-    this.inbox = null;
+  public getIdentityBackupJson(): string | null {
+    if (!this.settings.identity) return null;
+    const backup: KeyBackupFile = {
+      v: 1,
+      displayName: this.settings.displayName || "Peer",
+      identity: this.settings.identity,
+      exportedAt: Date.now(),
+    };
+    return JSON.stringify(backup, null, 2);
+  }
+
+  public downloadIdentityBackup() {
+    const json = this.getIdentityBackupJson();
+    if (!json || !this.settings.identity) return;
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `p2p-collab-keys-${this.settings.identity.pubKeyId.slice(0, 8)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    new Notice("Downloaded identity keys backup.");
+  }
+
+  public async importIdentityBackup(backup: KeyBackupFile) {
+    this.settings.identity = backup.identity;
+    if (backup.displayName) this.settings.displayName = backup.displayName;
+    await this.saveSettings();
+
     for (const s of this.sessions.values()) s.destroy();
     this.sessions.clear();
+    this.startInbox();
+    this.inbox?.start();
+    for (const cfg of this.settings.shares) {
+      await this.startSession(cfg);
+    }
+    this.refreshSidebars();
+    void this.rebindAllEditors();
+    new Notice(`Restored identity keys (${backup.identity.pubKeyId.slice(0, 8)}...)`);
   }
 
   public openSidebarFromSettings() {
@@ -446,7 +520,7 @@ export default class P2PCollabPlugin extends Plugin {
 
         matched = true;
         const boundFilePath = view.file.path;
-        const key = `${session.config.shareId}:${boundFilePath}:${binding.canWrite}:${binding.roleLabel}`;
+        const key = `${session.config.shareId}:${boundFilePath}:${binding.canWrite}:${binding.permLabel}`;
         const prev = this.boundViews.get(cm);
 
         if (prev?.key !== key) {
@@ -484,7 +558,7 @@ export default class P2PCollabPlugin extends Plugin {
           if (!binding.canWrite) {
             activeStatus = `P2P: Read-Only · live cursors on (${session.getPeerCount()} live)`;
           } else {
-            activeStatus = `P2P: ${binding.roleLabel} · live cursors on (${session.getPeerCount()} live)`;
+            activeStatus = `P2P: ${binding.permLabel} · live cursors on (${session.getPeerCount()} live)`;
           }
         }
         break;

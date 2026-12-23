@@ -22,6 +22,7 @@ export type RoomWireMessage =
       kind: "doc_update";
       docId: string;
       relPath: string;
+      scopePath: string;
       rawBytes: number;
       epoch: number;
       ivB64: string;
@@ -34,6 +35,7 @@ export type RoomWireMessage =
       transferId: string;
       docId: string;
       relPath: string;
+      scopePath: string;
       rawBytes: number;
       epoch: number;
       ivB64: string;
@@ -52,6 +54,7 @@ export type RoomWireMessage =
       kind: "blob_chunk";
       transferId: string;
       relPath: string;
+      scopePath: string;
       sha256: string;
       totalBytes: number;
       index: number;
@@ -64,6 +67,7 @@ export type RoomWireMessage =
   | {
       kind: "awareness";
       docId: string;
+      scopePath: string;
       ivB64: string;
       ciphertextB64: string;
     };
@@ -223,6 +227,10 @@ export class WebRTCRoom {
 
   public getPeerName(remotePeerId: string): string {
     return this.peers.get(remotePeerId)?.name || "peer";
+  }
+
+  public getPeerPubKeyId(remotePeerId: string): string | undefined {
+    return this.peers.get(remotePeerId)?.pubKeyId;
   }
 
   public getOpenPeerIds(): string[] {

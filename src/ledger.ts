@@ -1,5 +1,7 @@
 import { signText, verifyText } from "./crypto";
-import type { EffectivePermissions, LedgerOp, WrappedCek } from "./types";
+import type { ExplicitPathRule, LedgerOp, PathPerm, WrappedCek } from "./types";
+
+export const MANIFEST_SCOPE = "__manifest__";
 
 export interface MemberState {
   pubKeyId: string;
@@ -7,13 +9,28 @@ export interface MemberState {
   ecdhJwk: JsonWebKey;
   name: string;
   parentPubKeyId: string | null;
-  canWrite: boolean;
-  canShare: boolean;
   revoked: boolean;
+  /** Explicit rules keyed by scopePath (e.g. ".", "University", "University/Lab.md") */
+  pathRules: Map<string, PathPerm>;
 }
 
-function getOpUid(op: LedgerOp): string {
-  return op.opId ?? `seq-${op.seq}`;
+const PERM_RANK: Record<PathPerm, number> = { none: 0, read: 1, write: 2 };
+
+function minPerm(a: PathPerm, b: PathPerm): PathPerm {
+  return PERM_RANK[a] <= PERM_RANK[b] ? a : b;
+}
+
+export function normalizeScopePath(p: string): string {
+  const clean = p.replace(/^\/+|\/+$/g, "");
+  return clean === "" ? "." : clean;
+}
+
+export function doesScopeCover(scopePath: string, targetPath: string): boolean {
+  const s = normalizeScopePath(scopePath);
+  const t = normalizeScopePath(targetPath);
+  if (s === ".") return true;
+  if (t === ".") return false;
+  return t === s || t.startsWith(s + "/");
 }
 
 export function canonicalOpBody(op: LedgerOp): string {
@@ -34,8 +51,10 @@ export class PermissionLedger {
   private ops: LedgerOp[] = [];
   private seenOpIds = new Set<string>();
   private members = new Map<string, MemberState>();
-  private wrappedKeys = new Map<string, { epoch: number; wrappedCek: WrappedCek }>();
-  private currentEpoch = 1;
+  /** targetPubKeyId -> scopePath -> { epoch, wrappedKey } */
+  private wrappedKeys = new Map<string, Map<string, { epoch: number; wrappedKey: WrappedCek }>>();
+  private definedScopes = new Set<string>([MANIFEST_SCOPE, "."]);
+  private scopeEpochs = new Map<string, number>();
 
   constructor(
     public readonly ownerPubKeyId: string,
@@ -54,16 +73,51 @@ export class PermissionLedger {
     return max + 1;
   }
 
-  public getEpoch(): number {
-    return this.currentEpoch;
+  public getScopeEpoch(scopePath: string): number {
+    return this.scopeEpochs.get(scopePath) ?? 1;
+  }
+
+  public getDefinedScopes(): string[] {
+    return Array.from(this.definedScopes).filter((s) => s !== MANIFEST_SCOPE);
+  }
+
+  public getEncryptionScopeFor(relPath: string): string {
+    const clean = normalizeScopePath(relPath);
+    let best = ".";
+    for (const s of this.definedScopes) {
+      if (s === MANIFEST_SCOPE) continue;
+      if (doesScopeCover(s, clean)) {
+        if (best === "." || (s !== "." && s.length > best.length)) {
+          best = s;
+        }
+      }
+    }
+    return best;
   }
 
   public getMembers(): MemberState[] {
     return Array.from(this.members.values());
   }
 
+  public getMember(pubKeyId: string): MemberState | undefined {
+    return this.members.get(pubKeyId);
+  }
+
   public getChildren(parentPubKeyId: string | null): MemberState[] {
     return Array.from(this.members.values()).filter((m) => m.parentPubKeyId === parentPubKeyId);
+  }
+
+  public isActiveMember(pubKeyId: string): boolean {
+    const visited = new Set<string>();
+    let cur = this.members.get(pubKeyId);
+    while (cur) {
+      if (visited.has(cur.pubKeyId) || cur.revoked) return false;
+      visited.add(cur.pubKeyId);
+      if (cur.pubKeyId === this.ownerPubKeyId && cur.parentPubKeyId === null) return true;
+      if (!cur.parentPubKeyId) return false;
+      cur = this.members.get(cur.parentPubKeyId);
+    }
+    return false;
   }
 
   public isDescendant(ancestorId: string, targetId: string): boolean {
@@ -79,81 +133,114 @@ export class PermissionLedger {
     return false;
   }
 
-  public getEffectivePermissions(pubKeyId: string): EffectivePermissions {
-    const visited = new Set<string>();
-    let cur = this.members.get(pubKeyId);
-    if (!cur) return { canRead: false, canWrite: false, canShare: false, isOwner: false };
-
-    let canWrite = true;
-    let canShare = true;
-    let reachedOwner = false;
-
-    while (cur) {
-      if (visited.has(cur.pubKeyId) || cur.revoked) {
-        return { canRead: false, canWrite: false, canShare: false, isOwner: false };
-      }
-      visited.add(cur.pubKeyId);
-      canWrite = canWrite && cur.canWrite;
-      canShare = canShare && cur.canShare;
-
-      if (cur.pubKeyId === this.ownerPubKeyId && cur.parentPubKeyId === null) {
-        reachedOwner = true;
-        break;
-      }
-      if (!cur.parentPubKeyId) break;
-      cur = this.members.get(cur.parentPubKeyId);
-    }
-
-    if (!reachedOwner) {
-      return { canRead: false, canWrite: false, canShare: false, isOwner: false };
-    }
-    return {
-      canRead: true,
-      canWrite,
-      canShare,
-      isOwner: pubKeyId === this.ownerPubKeyId,
-    };
-  }
-
   public canManage(actorId: string, targetId: string): boolean {
     if (actorId === targetId || targetId === this.ownerPubKeyId) return false;
-    const actorPerms = this.getEffectivePermissions(actorId);
-    if (!actorPerms.canShare) return false;
+    if (!this.isActiveMember(actorId)) return false;
     return actorId === this.ownerPubKeyId || this.isDescendant(actorId, targetId);
   }
 
-  public formatRoleLabel(pubKeyId: string): string {
-    const p = this.getEffectivePermissions(pubKeyId);
-    if (!p.canRead) return "REVOKED";
-    if (p.isOwner) return "OWNER";
-    if (p.canShare && p.canWrite) return "MANAGER (R/W)";
-    if (p.canShare && !p.canWrite) return "MANAGER (RO)";
-    if (p.canWrite) return "EDITOR";
-    return "READER";
+  /** Evaluates a single member's own explicit rule matching relPath (longest matching rule) */
+  private getOwnRulePerm(member: MemberState, relPath: string): PathPerm {
+    const clean = normalizeScopePath(relPath);
+    let bestLen = -1;
+    let bestPerm: PathPerm = "none";
+
+    for (const [scope, perm] of member.pathRules.entries()) {
+      if (doesScopeCover(scope, clean)) {
+        const len = scope === "." ? 0 : scope.length;
+        if (len > bestLen) {
+          bestLen = len;
+          bestPerm = perm;
+        }
+      }
+    }
+    return bestPerm;
   }
 
-  public isAuthorizedWriter(pubKeyId: string): boolean {
-    return this.getEffectivePermissions(pubKeyId).canWrite;
+  /** Effective permission on relPath, intersected along the manager chain up to Owner */
+  public getEffectivePathPermission(pubKeyId: string, relPath: string): PathPerm {
+    if (!this.isActiveMember(pubKeyId)) return "none";
+    if (pubKeyId === this.ownerPubKeyId) return "write";
+
+    const visited = new Set<string>();
+    let cur = this.members.get(pubKeyId);
+    let perm: PathPerm = "write";
+
+    while (cur) {
+      if (visited.has(cur.pubKeyId) || cur.revoked) return "none";
+      visited.add(cur.pubKeyId);
+
+      if (cur.pubKeyId === this.ownerPubKeyId && cur.parentPubKeyId === null) {
+        return perm;
+      }
+      const ownPerm = this.getOwnRulePerm(cur, relPath);
+      perm = minPerm(perm, ownPerm);
+      if (perm === "none") return "none";
+
+      if (!cur.parentPubKeyId) return "none";
+      cur = this.members.get(cur.parentPubKeyId);
+    }
+    return "none";
   }
 
-  public isAuthorizedReader(pubKeyId: string): boolean {
-    return this.getEffectivePermissions(pubKeyId).canRead;
+  public hasAnyWritePermission(pubKeyId: string): boolean {
+    if (!this.isActiveMember(pubKeyId)) return false;
+    if (pubKeyId === this.ownerPubKeyId) return true;
+    const m = this.members.get(pubKeyId);
+    if (!m) return false;
+    for (const [scope, p] of m.pathRules.entries()) {
+      if (p === "write" && this.getEffectivePathPermission(pubKeyId, scope) === "write") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasAnyReadPermission(pubKeyId: string): boolean {
+    if (!this.isActiveMember(pubKeyId)) return false;
+    if (pubKeyId === this.ownerPubKeyId) return true;
+    const m = this.members.get(pubKeyId);
+    if (!m) return false;
+    for (const [scope, p] of m.pathRules.entries()) {
+      if (p !== "none" && this.getEffectivePathPermission(pubKeyId, scope) !== "none") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getExplicitRules(pubKeyId: string): Array<{ scopePath: string; perm: PathPerm }> {
+    const m = this.members.get(pubKeyId);
+    if (!m) return [];
+    return Array.from(m.pathRules.entries())
+      .map(([scopePath, perm]) => ({ scopePath, perm }))
+      .sort((a, b) => a.scopePath.localeCompare(b.scopePath));
+  }
+
+  public getMemberSummaryLabel(pubKeyId: string): string {
+    if (!this.isActiveMember(pubKeyId)) return "REVOKED";
+    if (pubKeyId === this.ownerPubKeyId) return "OWNER";
+    const childCount = this.getChildren(pubKeyId).filter((c) => !c.revoked).length;
+    const ruleCount = this.getExplicitRules(pubKeyId).length;
+    const mgrTag = childCount > 0 ? ` · Manager (${childCount})` : "";
+    return `${ruleCount} rule${ruleCount === 1 ? "" : "s"}${mgrTag}`;
   }
 
   public getSigningJwk(pubKeyId: string): JsonWebKey | null {
-    const m = this.members.get(pubKeyId);
-    if (!m || !this.getEffectivePermissions(pubKeyId).canRead) return null;
-    return m.signingJwk;
+    if (!this.isActiveMember(pubKeyId)) return null;
+    return this.members.get(pubKeyId)?.signingJwk ?? null;
   }
 
-  public getWrappedKeyFor(pubKeyId: string): { epoch: number; wrappedCek: WrappedCek } | null {
-    return this.wrappedKeys.get(pubKeyId) ?? null;
+  public getWrappedScopeKeysFor(
+    pubKeyId: string
+  ): Map<string, { epoch: number; wrappedKey: WrappedCek }> {
+    return this.wrappedKeys.get(pubKeyId) ?? new Map();
   }
 
   public async mergeOps(incoming: LedgerOp[]): Promise<boolean> {
     let changed = false;
     const pending = incoming
-      .filter((op) => !this.seenOpIds.has(getOpUid(op)))
+      .filter((op) => op.opId && !this.seenOpIds.has(op.opId))
       .sort((a, b) => a.ts - b.ts || a.seq - b.seq);
 
     let progressed = true;
@@ -161,15 +248,13 @@ export class PermissionLedger {
       progressed = false;
       for (let i = 0; i < pending.length; i++) {
         const op = pending[i];
-        const uid = getOpUid(op);
-        if (this.seenOpIds.has(uid)) {
+        if (this.seenOpIds.has(op.opId)) {
           pending.splice(i, 1);
           i--;
           continue;
         }
-        const ok = await this.verifyOp(op);
-        if (ok) {
-          this.seenOpIds.add(uid);
+        if (await this.verifyOp(op)) {
+          this.seenOpIds.add(op.opId);
           this.ops.push(op);
           this.applyOp(op);
           pending.splice(i, 1);
@@ -193,51 +278,52 @@ export class PermissionLedger {
     }
 
     const actor = this.members.get(op.actorPubKeyId);
-    if (!actor) return false;
-    const actorPerms = this.getEffectivePermissions(op.actorPubKeyId);
-    if (!actorPerms.canShare) return false;
+    if (!actor || !this.isActiveMember(op.actorPubKeyId)) return false;
+    const sigOk = await verifyText(actor.signingJwk, op.sig, canonicalOpBody(op));
+    if (!sigOk) return false;
 
-    const sigValid = await verifyText(actor.signingJwk, op.sig, canonicalOpBody(op));
-    if (!sigValid) return false;
-
-    if (op.op === "grant") {
+    if (op.op === "add_member") {
       if (op.targetPubKeyId === this.ownerPubKeyId) return false;
-      const grantWrite = op.canWrite ?? (op.role === "owner" || op.role === "editor");
-      const grantShare = op.canShare ?? op.role === "owner";
-
-      if (grantWrite && !actorPerms.canWrite) return false;
-      if (grantShare && !actorPerms.canShare) return false;
-
       const existing = this.members.get(op.targetPubKeyId);
       if (!existing) {
-        const parentId = op.parentPubKeyId ?? op.actorPubKeyId;
-        if (parentId !== op.actorPubKeyId) {
-          if (op.actorPubKeyId !== this.ownerPubKeyId || !this.members.has(parentId)) {
-            return false;
-          }
-        }
-        return true;
+        return (
+          op.parentPubKeyId === op.actorPubKeyId ||
+          (op.actorPubKeyId === this.ownerPubKeyId && this.members.has(op.parentPubKeyId))
+        );
       }
-
-      return op.actorPubKeyId === this.ownerPubKeyId || this.isDescendant(op.actorPubKeyId, op.targetPubKeyId);
-    }
-
-    if (op.op === "wrap_key") {
-      const existing = this.members.get(op.targetPubKeyId);
-      if (!existing) return false;
       return (
         op.actorPubKeyId === this.ownerPubKeyId ||
-        op.targetPubKeyId === this.ownerPubKeyId ||
         this.isDescendant(op.actorPubKeyId, op.targetPubKeyId)
       );
+    }
+
+    if (op.op === "set_path_perm") {
+      if (!this.canManage(op.actorPubKeyId, op.targetPubKeyId)) return false;
+      const scope = normalizeScopePath(op.scopePath);
+      const actorPerm = this.getEffectivePathPermission(op.actorPubKeyId, scope);
+      if (op.rule === "write" && actorPerm !== "write") return false;
+      if (op.rule === "read" && actorPerm === "none") return false;
+      return true;
+    }
+
+    if (op.op === "wrap_scope_key") {
+      if (!this.members.has(op.targetPubKeyId)) return false;
+      if (
+        op.actorPubKeyId !== this.ownerPubKeyId &&
+        op.targetPubKeyId !== this.ownerPubKeyId &&
+        !this.isDescendant(op.actorPubKeyId, op.targetPubKeyId)
+      ) {
+        return false;
+      }
+      if (op.scopePath !== MANIFEST_SCOPE) {
+        const actorPerm = this.getEffectivePathPermission(op.actorPubKeyId, op.scopePath);
+        if (actorPerm === "none") return false;
+      }
+      return true;
     }
 
     if (op.op === "revoke") {
-      if (op.targetPubKeyId === this.ownerPubKeyId) return false;
-      return (
-        op.actorPubKeyId === this.ownerPubKeyId ||
-        this.isDescendant(op.actorPubKeyId, op.targetPubKeyId)
-      );
+      return this.canManage(op.actorPubKeyId, op.targetPubKeyId);
     }
 
     return false;
@@ -251,50 +337,55 @@ export class PermissionLedger {
         ecdhJwk: op.ecdhJwk,
         name: op.name,
         parentPubKeyId: null,
-        canWrite: true,
-        canShare: true,
         revoked: false,
+        pathRules: new Map([[".", "write"]]),
       });
-    } else if (op.op === "grant") {
+    } else if (op.op === "add_member") {
       const existing = this.members.get(op.targetPubKeyId);
-      const grantWrite = op.canWrite ?? (op.role === "owner" || op.role === "editor");
-      const grantShare = op.canShare ?? op.role === "owner";
-      const parentPubKeyId = existing
-        ? existing.parentPubKeyId
-        : op.parentPubKeyId ?? op.actorPubKeyId;
-
-      this.members.set(op.targetPubKeyId, {
-        pubKeyId: op.targetPubKeyId,
-        signingJwk: op.targetSigningJwk,
-        ecdhJwk: op.targetEcdhJwk,
-        name: op.targetName,
-        parentPubKeyId,
-        canWrite: grantWrite,
-        canShare: grantShare,
-        revoked: false,
-      });
-      this.currentEpoch = Math.max(this.currentEpoch, op.epoch);
-      const prevWrap = this.wrappedKeys.get(op.targetPubKeyId);
-      if (!prevWrap || op.epoch >= prevWrap.epoch) {
-        this.wrappedKeys.set(op.targetPubKeyId, {
-          epoch: op.epoch,
-          wrappedCek: op.wrappedCek,
+      if (existing) {
+        existing.revoked = false;
+        existing.name = op.targetName;
+        existing.signingJwk = op.targetSigningJwk;
+        existing.ecdhJwk = op.targetEcdhJwk;
+      } else {
+        this.members.set(op.targetPubKeyId, {
+          pubKeyId: op.targetPubKeyId,
+          signingJwk: op.targetSigningJwk,
+          ecdhJwk: op.targetEcdhJwk,
+          name: op.targetName,
+          parentPubKeyId: op.parentPubKeyId,
+          revoked: false,
+          pathRules: new Map(),
         });
       }
-    } else if (op.op === "wrap_key") {
-      this.currentEpoch = Math.max(this.currentEpoch, op.epoch);
-      const prevWrap = this.wrappedKeys.get(op.targetPubKeyId);
-      if (!prevWrap || op.epoch >= prevWrap.epoch) {
-        this.wrappedKeys.set(op.targetPubKeyId, {
-          epoch: op.epoch,
-          wrappedCek: op.wrappedCek,
-        });
+    } else if (op.op === "set_path_perm") {
+      const m = this.members.get(op.targetPubKeyId);
+      if (!m) return;
+      const scope = normalizeScopePath(op.scopePath);
+      const rule: ExplicitPathRule = op.rule;
+      if (rule === "inherit") {
+        m.pathRules.delete(scope);
+      } else {
+        m.pathRules.set(scope, rule);
+      }
+    } else if (op.op === "wrap_scope_key") {
+      this.definedScopes.add(op.scopePath);
+      const prevEpoch = this.scopeEpochs.get(op.scopePath) ?? 0;
+      if (op.epoch > prevEpoch) this.scopeEpochs.set(op.scopePath, op.epoch);
+
+      let targetMap = this.wrappedKeys.get(op.targetPubKeyId);
+      if (!targetMap) {
+        targetMap = new Map();
+        this.wrappedKeys.set(op.targetPubKeyId, targetMap);
+      }
+      const prev = targetMap.get(op.scopePath);
+      if (!prev || op.epoch >= prev.epoch) {
+        targetMap.set(op.scopePath, { epoch: op.epoch, wrappedKey: op.wrappedKey });
       }
     } else if (op.op === "revoke") {
       const m = this.members.get(op.targetPubKeyId);
       if (m) m.revoked = true;
       this.wrappedKeys.delete(op.targetPubKeyId);
-      this.currentEpoch = Math.max(this.currentEpoch, op.epoch);
     }
   }
 }

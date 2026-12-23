@@ -63,7 +63,7 @@ export class SharesSidebarView extends ItemView {
         await navigator.clipboard.writeText(keyStr);
         new Notice("Copied your public key.");
       } catch {
-        new KeyDisplayModal(this.app, keyStr).open();
+        new KeyDisplayModal(this.app, "Your Public Key", keyStr).open();
       }
     };
 
@@ -183,10 +183,12 @@ export class SharesSidebarView extends ItemView {
     };
 
     const badges = top.createDiv({ cls: "p2p-badges" });
-    const perms = session.getMyPermissions();
-    const roleClass = perms.isOwner ? "owner" : perms.canWrite ? "editor" : "reader";
+    const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
+    const hasWrite = session.ledger.hasAnyWritePermission(myPubKeyId);
+    const roleClass = isOwner ? "owner" : hasWrite ? "editor" : "reader";
+    const badgeText = isOwner ? "owner" : hasWrite ? "member" : "limited";
     badges.createSpan({
-      text: session.getMyRoleLabel(),
+      text: badgeText,
       cls: `p2p-badge p2p-badge-${roleClass}`,
     });
 
@@ -198,7 +200,7 @@ export class SharesSidebarView extends ItemView {
 
     const controls = row.createDiv({ cls: "p2p-row-actions" });
     const manageBtn = controls.createEl("button", {
-      text: perms.canShare ? "Manage" : "Members",
+      text: "Manage",
       cls: "p2p-btn-subtle",
     });
     manageBtn.onclick = () => new ManageShareModal(this.app, this.plugin, session).open();

@@ -1,5 +1,6 @@
-export type Role = "owner" | "editor" | "reader";
 export type ShareType = "folder" | "note";
+export type PathPerm = "none" | "read" | "write";
+export type ExplicitPathRule = "inherit" | PathPerm;
 
 export interface StoredIdentity {
   pubKeyId: string;
@@ -7,6 +8,13 @@ export interface StoredIdentity {
   signingPrivateJwk: JsonWebKey;
   ecdhPublicJwk: JsonWebKey;
   ecdhPrivateJwk: JsonWebKey;
+}
+
+export interface KeyBackupFile {
+  v: 1;
+  displayName: string;
+  identity: StoredIdentity;
+  exportedAt: number;
 }
 
 export interface UserKeyBundle {
@@ -31,16 +39,9 @@ export interface WrappedCek {
   senderEcdhJwk: JsonWebKey;
 }
 
-export interface EffectivePermissions {
-  canRead: boolean;
-  canWrite: boolean;
-  canShare: boolean;
-  isOwner: boolean;
-}
-
 export type LedgerOp =
   | {
-      opId?: string;
+      opId: string;
       seq: number;
       op: "init";
       pubKeyId: string;
@@ -51,40 +52,46 @@ export type LedgerOp =
       sig: string;
     }
   | {
-      opId?: string;
+      opId: string;
       seq: number;
-      op: "grant";
+      op: "add_member";
       targetPubKeyId: string;
       targetSigningJwk: JsonWebKey;
       targetEcdhJwk: JsonWebKey;
       targetName: string;
-      parentPubKeyId?: string | null;
-      canWrite?: boolean;
-      canShare?: boolean;
-      role?: Role;
-      epoch: number;
-      wrappedCek: WrappedCek;
+      parentPubKeyId: string;
       ts: number;
       actorPubKeyId: string;
       sig: string;
     }
   | {
-      opId?: string;
+      opId: string;
       seq: number;
-      op: "wrap_key";
+      op: "set_path_perm";
       targetPubKeyId: string;
-      epoch: number;
-      wrappedCek: WrappedCek;
+      scopePath: string;
+      rule: ExplicitPathRule;
       ts: number;
       actorPubKeyId: string;
       sig: string;
     }
   | {
-      opId?: string;
+      opId: string;
+      seq: number;
+      op: "wrap_scope_key";
+      targetPubKeyId: string;
+      scopePath: string;
+      epoch: number;
+      wrappedKey: WrappedCek;
+      ts: number;
+      actorPubKeyId: string;
+      sig: string;
+    }
+  | {
+      opId: string;
       seq: number;
       op: "revoke";
       targetPubKeyId: string;
-      epoch: number;
       ts: number;
       actorPubKeyId: string;
       sig: string;
@@ -100,7 +107,7 @@ export interface ShareConfig {
   ownerEcdhJwk: JsonWebKey;
   signalingUrl: string;
   enabled: boolean;
-  ownerCekB64?: string;
+  ownerScopeKeys?: Record<string, { epoch: number; keyB64: string }>;
 }
 
 export interface ShareLinkPayload {

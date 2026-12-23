@@ -1,6 +1,12 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type P2PCollabPlugin from "./main";
-import { ContactsModal, CreateShareModal, KeyDisplayModal, ManageShareModal } from "./modals";
+import {
+  ContactsModal,
+  CreateShareModal,
+  ImportKeysModal,
+  KeyDisplayModal,
+  ManageShareModal,
+} from "./modals";
 
 export class P2PSettingsTab extends PluginSettingTab {
   private mountInputs = new Map<string, string>();
@@ -52,8 +58,31 @@ export class P2PSettingsTab extends PluginSettingTab {
             await navigator.clipboard.writeText(key);
             new Notice("Copied p2p-key:... to clipboard!");
           } catch {
-            new KeyDisplayModal(this.app, key).open();
+            new KeyDisplayModal(this.app, "Your Public Key", key).open();
           }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Backup / Restore Identity Keys (Public + Private)")
+      .setDesc("Download a JSON backup of your keys so you can keep your Owner/Manager access across devices.")
+      .addButton((b) =>
+        b.setButtonText("Download Keys").onClick(() => {
+          this.plugin.downloadIdentityBackup();
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("View Backup JSON").onClick(() => {
+          const json = this.plugin.getIdentityBackupJson();
+          if (json) new KeyDisplayModal(this.app, "Identity Key Backup (Keep Private!)", json).open();
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("Import Keys").onClick(() => {
+          new ImportKeysModal(this.app, async (backup) => {
+            await this.plugin.importIdentityBackup(backup);
+            this.display();
+          }).open();
         })
       );
 
@@ -66,7 +95,6 @@ export class P2PSettingsTab extends PluginSettingTab {
         })
       );
 
-    // Incoming Shares directly accessible in Settings (handy on Mobile!)
     const incoming = this.plugin.settings.incomingShares;
     if (incoming.length > 0) {
       containerEl.createEl("h3", { text: "Incoming Shares" });
@@ -105,22 +133,20 @@ export class P2PSettingsTab extends PluginSettingTab {
       }
     }
 
-    // Active Shares directly accessible in Settings
     const sessions = this.plugin.getSessions();
     if (sessions.length > 0) {
       containerEl.createEl("h3", { text: "Active Shares" });
       for (const s of sessions) {
-        const perms = s.getMyPermissions();
         new Setting(containerEl)
-          .setName(`${s.config.name} (${s.getMyRoleLabel()})`)
+          .setName(`${s.config.name}`)
           .setDesc(`Path: ${s.config.localPath} · ${s.getPeerCount()} peer(s) live`)
           .addButton((b) =>
-            b.setButtonText(perms.canShare ? "Manage" : "Members").onClick(() => {
+            b.setButtonText("Manage").onClick(() => {
               new ManageShareModal(this.app, this.plugin, s).open();
             })
           )
           .addButton((b) =>
-            b.setButtonText(perms.isOwner ? "Delete" : "Leave").onClick(async () => {
+            b.setButtonText(s.isOwner() ? "Delete" : "Leave").onClick(async () => {
               await this.plugin.removeShare(s.config.shareId);
               this.display();
             })
