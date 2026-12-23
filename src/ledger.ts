@@ -133,6 +133,17 @@ export class PermissionLedger {
     return false;
   }
 
+  public getValidManagerCandidates(actorId: string, targetId: string): MemberState[] {
+    if (!this.canManage(actorId, targetId)) return [];
+    return this.getMembers().filter((m) => {
+      if (!this.isActiveMember(m.pubKeyId)) return false;
+      if (m.pubKeyId === targetId) return false;
+      if (m.pubKeyId !== actorId && !this.isDescendant(actorId, m.pubKeyId)) return false;
+      if (this.isDescendant(targetId, m.pubKeyId)) return false;
+      return true;
+    });
+  }
+
   public canManage(actorId: string, targetId: string): boolean {
     if (actorId === targetId || targetId === this.ownerPubKeyId) return false;
     if (!this.isActiveMember(actorId)) return false;
@@ -322,6 +333,25 @@ export class PermissionLedger {
       return true;
     }
 
+    if (op.op === "reassign_manager") {
+      if (op.targetPubKeyId === this.ownerPubKeyId) return false;
+      if (!this.canManage(op.actorPubKeyId, op.targetPubKeyId)) return false;
+      if (!this.isActiveMember(op.newParentPubKeyId)) return false;
+      if (
+        op.newParentPubKeyId !== op.actorPubKeyId &&
+        !this.isDescendant(op.actorPubKeyId, op.newParentPubKeyId)
+      ) {
+        return false;
+      }
+      if (
+        op.newParentPubKeyId === op.targetPubKeyId ||
+        this.isDescendant(op.targetPubKeyId, op.newParentPubKeyId)
+      ) {
+        return false;
+      }
+      return true;
+    }
+
     if (op.op === "revoke") {
       return this.canManage(op.actorPubKeyId, op.targetPubKeyId);
     }
@@ -382,6 +412,9 @@ export class PermissionLedger {
       if (!prev || op.epoch >= prev.epoch) {
         targetMap.set(op.scopePath, { epoch: op.epoch, wrappedKey: op.wrappedKey });
       }
+    } else if (op.op === "reassign_manager") {
+      const m = this.members.get(op.targetPubKeyId);
+      if (m) m.parentPubKeyId = op.newParentPubKeyId;
     } else if (op.op === "revoke") {
       const m = this.members.get(op.targetPubKeyId);
       if (m) m.revoked = true;

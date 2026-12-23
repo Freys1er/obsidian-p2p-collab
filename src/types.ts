@@ -90,6 +90,16 @@ export type LedgerOp =
   | {
       opId: string;
       seq: number;
+      op: "reassign_manager";
+      targetPubKeyId: string;
+      newParentPubKeyId: string;
+      ts: number;
+      actorPubKeyId: string;
+      sig: string;
+    }
+  | {
+      opId: string;
+      seq: number;
       op: "revoke";
       targetPubKeyId: string;
       ts: number;

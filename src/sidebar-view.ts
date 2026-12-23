@@ -728,8 +728,54 @@ export class SharesSidebarView extends ItemView {
     myPubKeyId: string
   ) {
     const panel = container.createDiv({ cls: "p2p-access-panel" });
+    const member = session.ledger.getMember(targetId);
     const canManage = session.ledger.canManage(myPubKeyId, targetId);
     const isActive = session.ledger.isActiveMember(targetId);
+
+    if (member && member.parentPubKeyId) {
+      const mgrBox = panel.createDiv({ cls: "p2p-grant-box" });
+      mgrBox.style.marginTop = "0";
+      mgrBox.style.paddingTop = "0";
+      mgrBox.style.borderTop = "none";
+      mgrBox.style.marginBottom = "8px";
+      mgrBox.createDiv({ text: "Manager", cls: "p2p-section-header" });
+
+      if (canManage && isActive) {
+        const candidates = session.ledger.getValidManagerCandidates(myPubKeyId, targetId);
+        candidates.sort((a, b) => {
+          if (a.pubKeyId === myPubKeyId) return -1;
+          if (b.pubKeyId === myPubKeyId) return 1;
+          const aName = this.plugin.settings.contacts.find((c) => c.pubKeyId === a.pubKeyId)?.name || a.name;
+          const bName = this.plugin.settings.contacts.find((c) => c.pubKeyId === b.pubKeyId)?.name || b.name;
+          return aName.localeCompare(bName);
+        });
+
+        const mgrSelect = mgrBox.createEl("select", { cls: "dropdown p2p-full-select" });
+        for (const c of candidates) {
+          const alias = this.plugin.settings.contacts.find((x) => x.pubKeyId === c.pubKeyId)?.name;
+          const baseName = alias || c.name || "Peer";
+          const label = c.pubKeyId === myPubKeyId ? `${baseName} (You)` : baseName;
+          const opt = mgrSelect.createEl("option", { value: c.pubKeyId, text: label });
+          if (c.pubKeyId === member.parentPubKeyId) opt.selected = true;
+        }
+
+        mgrSelect.onchange = async () => {
+          try {
+            await session.reassignMemberManager(targetId, mgrSelect.value);
+            this.render();
+          } catch (err) {
+            new Notice(err instanceof Error ? err.message : "Failed to change manager.");
+            this.render();
+          }
+        };
+      } else {
+        const parent = session.ledger.getMember(member.parentPubKeyId);
+        const parentAlias = parent
+          ? this.plugin.settings.contacts.find((c) => c.pubKeyId === parent.pubKeyId)?.name || parent.name
+          : "Unknown";
+        mgrBox.createDiv({ text: parentAlias, cls: "p2p-muted" });
+      }
+    }
 
     const rules = session.ledger.getExplicitRules(targetId);
     if (rules.length === 0) {

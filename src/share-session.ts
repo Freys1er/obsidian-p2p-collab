@@ -514,6 +514,132 @@ export class ShareSession {
     this.onUiUpdate();
   }
 
+  public async reassignMemberManager(targetPubKeyId: string, newParentPubKeyId: string) {
+    if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) {
+      throw new Error("You cannot manage this member.");
+    }
+    const valid = this.ledger
+      .getValidManagerCandidates(this.identity.pubKeyId, targetPubKeyId)
+      .some((m) => m.pubKeyId === newParentPubKeyId);
+    if (!valid) {
+      throw new Error("Invalid manager selection.");
+    }
+
+    const subtreeIds = [
+      targetPubKeyId,
+      ...this.ledger
+        .getMembers()
+        .filter((m) => this.ledger.isDescendant(targetPubKeyId, m.pubKeyId))
+        .map((m) => m.pubKeyId),
+    ];
+
+    const hadAccessBefore = new Map<string, Set<string>>();
+    for (const scopePath of this.scopeKeys.keys()) {
+      if (scopePath === MANIFEST_SCOPE) continue;
+      const set = new Set<string>();
+      for (const id of subtreeIds) {
+        if (this.ledger.getEffectivePathPermission(id, scopePath) !== "none") {
+          set.add(id);
+        }
+      }
+      hadAccessBefore.set(scopePath, set);
+    }
+
+    const op = await signLedgerOp(this.identity.signingPrivateJwk, {
+      opId: crypto.randomUUID(),
+      seq: this.ledger.getNextSeq(),
+      op: "reassign_manager",
+      targetPubKeyId,
+      newParentPubKeyId,
+      ts: Date.now(),
+      actorPubKeyId: this.identity.pubKeyId,
+    });
+    await this.appendLedgerOp(op);
+
+    const opsToSend: LedgerOp[] = [op];
+
+    for (const [scopePath, prevSet] of hadAccessBefore.entries()) {
+      let lostAccess = false;
+      for (const id of prevSet) {
+        if (this.ledger.getEffectivePathPermission(id, scopePath) === "none") {
+          lostAccess = true;
+          break;
+        }
+      }
+
+      if (lostAccess) {
+        if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, scopePath) === "none") {
+          continue;
+        }
+        const nextEpoch = this.ledger.getScopeEpoch(scopePath) + 1;
+        const freshKey = await generateRawCek();
+        this.scopeKeys.set(scopePath, { epoch: nextEpoch, keyRaw: freshKey });
+        if (this.isOwner()) {
+          this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+          this.config.ownerScopeKeys[scopePath] = {
+            epoch: nextEpoch,
+            keyB64: uint8ToBase64(freshKey),
+          };
+        }
+        for (const m of this.ledger.getMembers()) {
+          if (m.pubKeyId === this.identity.pubKeyId) continue;
+          if (this.ledger.getEffectivePathPermission(m.pubKeyId, scopePath) === "none") continue;
+          const wrappedKey = await wrapCekForPeer(
+            this.identity.ecdhPrivateJwk,
+            this.identity.ecdhPublicJwk,
+            m.ecdhJwk,
+            freshKey
+          );
+          const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+            opId: crypto.randomUUID(),
+            seq: this.ledger.getNextSeq(),
+            op: "wrap_scope_key",
+            targetPubKeyId: m.pubKeyId,
+            scopePath,
+            epoch: nextEpoch,
+            wrappedKey,
+            ts: Date.now(),
+            actorPubKeyId: this.identity.pubKeyId,
+          });
+          await this.appendLedgerOp(wrapOp);
+          opsToSend.push(wrapOp);
+        }
+      } else {
+        const keyRaw = this.scopeKeys.get(scopePath)?.keyRaw;
+        if (!keyRaw) continue;
+        for (const id of subtreeIds) {
+          if (prevSet.has(id)) continue;
+          if (this.ledger.getEffectivePathPermission(id, scopePath) === "none") continue;
+          const m = this.ledger.getMember(id);
+          if (!m) continue;
+          const wrappedKey = await wrapCekForPeer(
+            this.identity.ecdhPrivateJwk,
+            this.identity.ecdhPublicJwk,
+            m.ecdhJwk,
+            keyRaw
+          );
+          const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+            opId: crypto.randomUUID(),
+            seq: this.ledger.getNextSeq(),
+            op: "wrap_scope_key",
+            targetPubKeyId: id,
+            scopePath,
+            epoch: this.ledger.getScopeEpoch(scopePath),
+            wrappedKey,
+            ts: Date.now(),
+            actorPubKeyId: this.identity.pubKeyId,
+          });
+          await this.appendLedgerOp(wrapOp);
+          opsToSend.push(wrapOp);
+        }
+      }
+    }
+
+    if (this.isOwner()) await this.onSaveConfig();
+    this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
+    this.onUiUpdate();
+  }
+
   public async revokeMember(targetPubKeyId: string) {
     if (!this.ledger.canManage(this.identity.pubKeyId, targetPubKeyId)) return;
 
