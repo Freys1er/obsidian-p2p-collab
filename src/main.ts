@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Platform, Plugin, TFile, normalizePath } from "obsidian";
+import { MarkdownView, Notice, Platform, Plugin, TFile, TFolder, normalizePath } from "obsidian";
 import { Compartment, EditorState, Extension, StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
@@ -6,10 +6,9 @@ import { yCollab } from "y-codemirror.next";
 import { encodeKeyBundle, generateIdentity } from "./crypto";
 import { InboxManager } from "./inbox";
 import { liveMouseExtension } from "./mouse-cursor";
-import { CreateShareModal, PathPermissionsModal } from "./modals";
 import { P2PSettingsTab } from "./settings-tab";
 import { ShareSession } from "./share-session";
-import { SharesSidebarView, VIEW_TYPE_P2P_SHARES } from "./sidebar-view";
+import { SharesSidebarView, SidebarRoute, VIEW_TYPE_P2P_SHARES } from "./sidebar-view";
 import {
   DEFAULT_SETTINGS,
   KeyBackupFile,
@@ -46,26 +45,20 @@ export default class P2PCollabPlugin extends Plugin {
 
     this.patchMarkdownViewSwitchSafety();
 
-    this.addRibbonIcon("users", "Open P2P Shares", () => void this.activateSidebar());
+    this.addRibbonIcon("users", "Open P2P Shares", () => void this.openSidebarRoute({ page: "home" }));
 
     this.addCommand({
       id: "p2p-open-sidebar",
       name: "Open P2P Shares Manager",
-      callback: () => void this.activateSidebar(),
+      callback: () => void this.openSidebarRoute({ page: "home" }),
     });
 
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
-        // Check if this folder/file is inside an existing Share
         for (const session of this.sessions.values()) {
           const clean = normalizePath(file.path);
           const root = normalizePath(session.config.localPath);
-          let rel: string | null = null;
-          if (clean === root) {
-            rel = ".";
-          } else {
-            rel = session.resolveRelPath(file.path);
-          }
+          const rel = clean === root ? "." : session.resolveRelPath(file.path);
           if (rel !== null) {
             const relScope = rel;
             menu.addItem((item) => {
@@ -73,7 +66,12 @@ export default class P2PCollabPlugin extends Plugin {
                 .setTitle("P2P Permissions...")
                 .setIcon("lock")
                 .onClick(() => {
-                  new PathPermissionsModal(this.app, this, session, relScope).open();
+                  void this.openSidebarRoute({
+                    page: "path-perms",
+                    shareId: session.config.shareId,
+                    relPath: relScope,
+                    backTo: "home",
+                  });
                 });
             });
             break;
@@ -85,9 +83,14 @@ export default class P2PCollabPlugin extends Plugin {
             .setTitle("Share via P2P...")
             .setIcon("users")
             .onClick(() => {
-              new CreateShareModal(this.app, file, (name, type, localPath) =>
-                this.createShare(name, type, localPath)
-              ).open();
+              const type: ShareType = file instanceof TFolder ? "folder" : "note";
+              const name = file instanceof TFile ? file.basename : file.name || "Shared Vault";
+              void this.openSidebarRoute({
+                page: "create",
+                path: file.path,
+                name,
+                type,
+              });
             });
         });
       })
@@ -227,9 +230,18 @@ export default class P2PCollabPlugin extends Plugin {
     new Notice(`Restored identity keys (${backup.identity.pubKeyId.slice(0, 8)}...)`);
   }
 
-  public openSidebarFromSettings() {
+  public openSidebarFromSettings(route: SidebarRoute = { page: "home" }) {
     (this.app as unknown as { setting?: { close?: () => void } }).setting?.close?.();
-    void this.activateSidebar();
+    void this.openSidebarRoute(route);
+  }
+
+  public async openSidebarRoute(route: SidebarRoute) {
+    await this.activateSidebar();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES)) {
+      if (leaf.view instanceof SharesSidebarView) {
+        leaf.view.setRoute(route);
+      }
+    }
   }
 
   private patchMarkdownViewSwitchSafety() {
@@ -391,7 +403,7 @@ export default class P2PCollabPlugin extends Plugin {
     this.settings.shares.push(cfg);
     await this.saveSettings();
     await this.startSession(cfg);
-    void this.activateSidebar();
+    await this.openSidebarRoute({ page: "manage", shareId: cfg.shareId, tab: "members" });
     new Notice(`Created P2P share "${name}"`);
   }
 
@@ -602,7 +614,7 @@ export default class P2PCollabPlugin extends Plugin {
   private refreshSidebars() {
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES)) {
       if (leaf.view instanceof SharesSidebarView) {
-        leaf.view.render();
+        leaf.view.refreshIfNotTyping();
       }
     }
   }

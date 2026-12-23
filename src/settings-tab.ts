@@ -1,12 +1,6 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type P2PCollabPlugin from "./main";
-import {
-  ContactsModal,
-  CreateShareModal,
-  ImportKeysModal,
-  KeyDisplayModal,
-  ManageShareModal,
-} from "./modals";
+import { ImportKeysModal, KeyDisplayModal } from "./modals";
 
 export class P2PSettingsTab extends PluginSettingTab {
   private mountInputs = new Map<string, string>();
@@ -21,20 +15,17 @@ export class P2PSettingsTab extends PluginSettingTab {
     containerEl.createEl("h2", { text: "P2P Collab" });
 
     new Setting(containerEl)
-      .setName("P2P Shares Panel")
-      .setDesc("Open the sidebar panel (located in the left drawer on mobile).")
+      .setName("P2P Shares Sidebar")
+      .setDesc("Manage shares, contacts, and folder permissions inside the sidebar.")
       .addButton((b) =>
         b
-          .setButtonText("Open P2P Shares Panel")
+          .setButtonText("Open P2P Shares")
           .setCta()
-          .onClick(() => this.plugin.openSidebarFromSettings())
+          .onClick(() => this.plugin.openSidebarFromSettings({ page: "home" }))
       )
       .addButton((b) =>
         b.setButtonText("+ New Share").onClick(() => {
-          new CreateShareModal(this.app, null, async (name, type, localPath) => {
-            await this.plugin.createShare(name, type, localPath);
-            this.display();
-          }).open();
+          this.plugin.openSidebarFromSettings({ page: "create" });
         })
       );
 
@@ -91,7 +82,7 @@ export class P2PSettingsTab extends PluginSettingTab {
       .setDesc(`${this.plugin.settings.contacts.length} saved contact(s)`)
       .addButton((b) =>
         b.setButtonText("Manage Contacts").onClick(() => {
-          new ContactsModal(this.app, this.plugin).open();
+          this.plugin.openSidebarFromSettings({ page: "contacts" });
         })
       );
 
@@ -141,8 +132,12 @@ export class P2PSettingsTab extends PluginSettingTab {
           .setName(`${s.config.name}`)
           .setDesc(`Path: ${s.config.localPath} · ${s.getPeerCount()} peer(s) live`)
           .addButton((b) =>
-            b.setButtonText("Manage").onClick(() => {
-              new ManageShareModal(this.app, this.plugin, s).open();
+            b.setButtonText("Manage in Sidebar").onClick(() => {
+              this.plugin.openSidebarFromSettings({
+                page: "manage",
+                shareId: s.config.shareId,
+                tab: "members",
+              });
             })
           )
           .addButton((b) =>
