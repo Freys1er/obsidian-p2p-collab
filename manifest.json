@@ -1,0 +1,9 @@
+{
+  "id": "p2p-collab",
+  "name": "P2P Collab",
+  "version": "0.2.0",
+  "minAppVersion": "1.5.0",
+  "description": "Decentralized WebRTC P2P note collaboration with live cursors and mouse pointers.",
+  "author": "You",
+  "isDesktopOnly": false
+}

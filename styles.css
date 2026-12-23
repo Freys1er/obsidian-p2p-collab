@@ -1,0 +1,275 @@
+.cm-editor {
+  position: relative;
+}
+
+.p2p-mouse-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 40;
+}
+
+.p2p-mouse-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition: transform 45ms linear;
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.p2p-mouse-label {
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+  margin-top: 10px;
+}
+
+/* Remote text cursor & selection tag (y-codemirror.next) */
+.cm-ySelectionCaret {
+  position: relative;
+  border-left: 2px solid;
+  margin-left: -1px;
+  margin-right: -1px;
+  box-sizing: border-box;
+  display: inline;
+}
+
+.cm-ySelectionInfo {
+  position: absolute;
+  top: -1.45em;
+  left: -2px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: #fff;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.92 !important;
+  z-index: 30;
+}
+
+/* Clean Minimalist Sidebar */
+.p2p-sidebar {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p2p-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.p2p-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.p2p-identity-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.p2p-key-pill {
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--background-secondary);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.p2p-link-row,
+.p2p-primary-actions,
+.p2p-row-actions,
+.p2p-actions-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.p2p-flex-btn {
+  flex: 1;
+}
+
+.p2p-btn-subtle {
+  font-size: 11px;
+  padding: 3px 8px;
+  height: auto;
+  line-height: 1.4;
+}
+
+.p2p-btn-muted {
+  color: var(--text-muted);
+}
+
+.p2p-btn-danger {
+  font-size: 11px;
+  padding: 3px 8px;
+  height: auto;
+  line-height: 1.4;
+  color: var(--text-error);
+}
+
+.p2p-section-header {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.p2p-empty,
+.p2p-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.p2p-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p2p-share-row {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.p2p-share-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.p2p-share-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-normal);
+  text-decoration: none;
+  cursor: pointer;
+  word-break: break-word;
+}
+
+.p2p-share-name:hover {
+  text-decoration: underline;
+}
+
+.p2p-share-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.p2p-badges {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.p2p-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+}
+
+.p2p-badge-owner { background: var(--interactive-accent); color: var(--text-on-accent); }
+.p2p-badge-editor { background: rgba(46, 204, 113, 0.16); color: #2ecc71; }
+.p2p-badge-reader { background: rgba(241, 196, 15, 0.16); color: #d4a017; }
+
+.p2p-member-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+  gap: 8px;
+}
+
+.p2p-invite-box {
+  width: 100%;
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  padding: 6px;
+  margin-top: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+}
+
+.p2p-transfer-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.p2p-transfer-name {
+  font-size: 12px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.p2p-badge-upload {
+  background: rgba(52, 152, 219, 0.16);
+  color: #3498db;
+}
+
+.p2p-badge-download {
+  background: rgba(155, 89, 182, 0.16);
+  color: #a864c9;
+}
+
+.p2p-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.p2p-progress-fill {
+  height: 100%;
+  background: var(--interactive-accent);
+  transition: width 80ms linear;
+}
+
+.p2p-progress-fill.is-done {
+  background: #2ecc71;
+}
+
+.p2p-mount-input {
+  width: 100%;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}

@@ -1,0 +1,148 @@
+export type Role = "owner" | "editor" | "reader";
+export type ShareType = "folder" | "note";
+
+export interface StoredIdentity {
+  pubKeyId: string;
+  signingPublicJwk: JsonWebKey;
+  signingPrivateJwk: JsonWebKey;
+  ecdhPublicJwk: JsonWebKey;
+  ecdhPrivateJwk: JsonWebKey;
+}
+
+export interface UserKeyBundle {
+  v: 1;
+  pubKeyId: string;
+  name: string;
+  signingPublicJwk: JsonWebKey;
+  ecdhPublicJwk: JsonWebKey;
+}
+
+export interface ContactEntry {
+  pubKeyId: string;
+  name: string;
+  signingPublicJwk: JsonWebKey;
+  ecdhPublicJwk: JsonWebKey;
+  addedAt: number;
+}
+
+export interface WrappedCek {
+  ivB64: string;
+  ciphertextB64: string;
+  senderEcdhJwk: JsonWebKey;
+}
+
+export type LedgerOp =
+  | {
+      seq: number;
+      op: "init";
+      pubKeyId: string;
+      signingJwk: JsonWebKey;
+      ecdhJwk: JsonWebKey;
+      name: string;
+      ts: number;
+      sig: string;
+    }
+  | {
+      seq: number;
+      op: "grant";
+      targetPubKeyId: string;
+      targetSigningJwk: JsonWebKey;
+      targetEcdhJwk: JsonWebKey;
+      targetName: string;
+      role: Role;
+      epoch: number;
+      wrappedCek: WrappedCek;
+      ts: number;
+      actorPubKeyId: string;
+      sig: string;
+    }
+  | {
+      seq: number;
+      op: "wrap_key";
+      targetPubKeyId: string;
+      epoch: number;
+      wrappedCek: WrappedCek;
+      ts: number;
+      actorPubKeyId: string;
+      sig: string;
+    }
+  | {
+      seq: number;
+      op: "revoke";
+      targetPubKeyId: string;
+      epoch: number;
+      ts: number;
+      actorPubKeyId: string;
+      sig: string;
+    };
+
+export interface ShareConfig {
+  shareId: string;
+  name: string;
+  type: ShareType;
+  localPath: string;
+  ownerPubKeyId: string;
+  ownerSigningJwk: JsonWebKey;
+  ownerEcdhJwk: JsonWebKey;
+  signalingUrl: string;
+  enabled: boolean;
+  ownerCekB64?: string;
+}
+
+export interface ShareLinkPayload {
+  v: 1;
+  shareId: string;
+  name: string;
+  type: ShareType;
+  ownerPubKeyId: string;
+  ownerSigningJwk: JsonWebKey;
+  ownerEcdhJwk: JsonWebKey;
+  signalingUrl: string;
+}
+
+export interface PendingOffer {
+  id: string;
+  shareId: string;
+  targetPubKeyId: string;
+  targetEcdhJwk: JsonWebKey;
+  payload: ShareLinkPayload;
+}
+
+export interface IncomingShare {
+  payload: ShareLinkPayload;
+  fromName: string;
+  receivedAt: number;
+}
+
+export interface TransferItem {
+  id: string;
+  shareId: string;
+  shareName: string;
+  fileName: string;
+  direction: "upload" | "download";
+  targetLabel: string;
+  totalBytes: number;
+  completedBytes: number;
+  status: "active" | "done" | "error";
+  updatedAt: number;
+}
+
+export interface PluginSettings {
+  signalingUrl: string;
+  displayName: string;
+  identity: StoredIdentity | null;
+  contacts: ContactEntry[];
+  shares: ShareConfig[];
+  pendingOffers: PendingOffer[];
+  incomingShares: IncomingShare[];
+}
+
+export const DEFAULT_SETTINGS: PluginSettings = {
+  signalingUrl: "wss://obsidian-p2p-signaling.freyster-dev.workers.dev",
+  displayName: "Peer",
+  identity: null,
+  contacts: [],
+  shares: [],
+  pendingOffers: [],
+  incomingShares: [],
+};
