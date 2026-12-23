@@ -355,6 +355,18 @@ export class ShareSession {
     return unlockedNew;
   }
 
+    private broadcastLedgerOps(ops: LedgerOp[], targetPeerId?: string) {
+    if (!this.room || ops.length === 0) return;
+    for (let i = 0; i < ops.length; i += 10) {
+      const msg: RoomWireMessage = { kind: "ledger_ops", ops: ops.slice(i, i + 10) };
+      if (targetPeerId) {
+        this.room.sendTo(targetPeerId, msg);
+      } else {
+        this.room.broadcast(msg);
+      }
+    }
+  }
+
   private async appendLedgerOp(op: LedgerOp) {
     const accepted = await this.ledger.mergeOps([op]);
     if (accepted.length > 0) {
@@ -429,6 +441,26 @@ export class ShareSession {
       throw new Error("You do not have access to this path.");
     }
 
+    const subtreeIds = [
+      targetPubKeyId,
+      ...this.ledger
+        .getMembers()
+        .filter((m) => this.ledger.isDescendant(targetPubKeyId, m.pubKeyId))
+        .map((m) => m.pubKeyId),
+    ];
+
+    const hadScopeAccess = new Map<string, Set<string>>();
+    const allScopes = new Set<string>([scopePath, ...this.ledger.getDefinedScopes()]);
+    for (const s of allScopes) {
+      const set = new Set<string>();
+      for (const id of subtreeIds) {
+        if (this.ledger.getEffectivePathPermission(id, s) !== "none") {
+          set.add(id);
+        }
+      }
+      hadScopeAccess.set(s, set);
+    }
+
     const permOp = await signLedgerOp(this.identity.signingPrivateJwk, {
       opId: crypto.randomUUID(),
       seq: this.ledger.getNextSeq(),
@@ -443,82 +475,128 @@ export class ShareSession {
 
     const opsToSend: LedgerOp[] = [permOp];
 
-    // If granting read/write, ensure scopePath has a dedicated key wrapped for all authorized members
-    // If setting "none" (restricting), rotate scopePath key excluding unauthorized peers
-    const isRestricting = rule === "none" || rule === "inherit";
-    const newEpoch = isRestricting
-      ? this.ledger.getScopeEpoch(scopePath) + 1
-      : this.ledger.getScopeEpoch(scopePath);
+    // Update UI & send the permission op immediately if no key rotation is needed
+    let needsOwnerSave = false;
 
-    let scopeKey = this.scopeKeys.get(scopePath)?.keyRaw;
-    if (!scopeKey || isRestricting) {
-      scopeKey = await generateRawCek();
-      this.scopeKeys.set(scopePath, { epoch: newEpoch, keyRaw: scopeKey });
-      if (this.isOwner()) {
-        this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
-        this.config.ownerScopeKeys[scopePath] = {
-          epoch: newEpoch,
-          keyB64: uint8ToBase64(scopeKey),
-        };
-        await this.onSaveConfig();
+    for (const s of allScopes) {
+      const prevSet = hadScopeAccess.get(s) ?? new Set<string>();
+      let anyoneLost = false;
+      for (const id of prevSet) {
+        if (this.ledger.getEffectivePathPermission(id, s) === "none") {
+          anyoneLost = true;
+          break;
+        }
+      }
+
+      if (anyoneLost) {
+        if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, s) === "none") {
+          continue;
+        }
+        const nextEpoch = this.ledger.getScopeEpoch(s) + 1;
+        const freshKey = await generateRawCek();
+        this.scopeKeys.set(s, { epoch: nextEpoch, keyRaw: freshKey });
+        if (this.isOwner()) {
+          this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+          this.config.ownerScopeKeys[s] = { epoch: nextEpoch, keyB64: uint8ToBase64(freshKey) };
+          needsOwnerSave = true;
+        }
+        for (const m of this.ledger.getMembers()) {
+          if (m.pubKeyId === this.identity.pubKeyId) continue;
+          if (this.ledger.getEffectivePathPermission(m.pubKeyId, s) === "none") continue;
+          const wrappedKey = await wrapCekForPeer(
+            this.identity.ecdhPrivateJwk,
+            this.identity.ecdhPublicJwk,
+            m.ecdhJwk,
+            freshKey
+          );
+          const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+            opId: crypto.randomUUID(),
+            seq: this.ledger.getNextSeq(),
+            op: "wrap_scope_key",
+            targetPubKeyId: m.pubKeyId,
+            scopePath: s,
+            epoch: nextEpoch,
+            wrappedKey,
+            ts: Date.now(),
+            actorPubKeyId: this.identity.pubKeyId,
+          });
+          await this.appendLedgerOp(wrapOp);
+          opsToSend.push(wrapOp);
+        }
+        continue;
+      }
+
+      // If s is the newly granted scopePath and does not have a key yet, create one once
+      let scopeKey = this.scopeKeys.get(s)?.keyRaw;
+      const targetNowHas = this.ledger.getEffectivePathPermission(targetPubKeyId, s) !== "none";
+      if (!scopeKey && s === scopePath && targetNowHas) {
+        const epoch = this.ledger.getScopeEpoch(s);
+        scopeKey = await generateRawCek();
+        this.scopeKeys.set(s, { epoch, keyRaw: scopeKey });
+        if (this.isOwner()) {
+          this.config.ownerScopeKeys = this.config.ownerScopeKeys || {};
+          this.config.ownerScopeKeys[s] = { epoch, keyB64: uint8ToBase64(scopeKey) };
+          needsOwnerSave = true;
+        }
+        for (const m of this.ledger.getMembers()) {
+          if (m.pubKeyId === this.identity.pubKeyId) continue;
+          if (this.ledger.getEffectivePathPermission(m.pubKeyId, s) === "none") continue;
+          const wrappedKey = await wrapCekForPeer(
+            this.identity.ecdhPrivateJwk,
+            this.identity.ecdhPublicJwk,
+            m.ecdhJwk,
+            scopeKey
+          );
+          const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+            opId: crypto.randomUUID(),
+            seq: this.ledger.getNextSeq(),
+            op: "wrap_scope_key",
+            targetPubKeyId: m.pubKeyId,
+            scopePath: s,
+            epoch,
+            wrappedKey,
+            ts: Date.now(),
+            actorPubKeyId: this.identity.pubKeyId,
+          });
+          await this.appendLedgerOp(wrapOp);
+          opsToSend.push(wrapOp);
+        }
+        continue;
+      }
+
+      // Otherwise only wrap existing key for subtree members who newly gained access to s
+      if (scopeKey) {
+        for (const id of subtreeIds) {
+          if (prevSet.has(id)) continue;
+          if (this.ledger.getEffectivePathPermission(id, s) === "none") continue;
+          const m = this.ledger.getMember(id);
+          if (!m) continue;
+          const wrappedKey = await wrapCekForPeer(
+            this.identity.ecdhPrivateJwk,
+            this.identity.ecdhPublicJwk,
+            m.ecdhJwk,
+            scopeKey
+          );
+          const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
+            opId: crypto.randomUUID(),
+            seq: this.ledger.getNextSeq(),
+            op: "wrap_scope_key",
+            targetPubKeyId: id,
+            scopePath: s,
+            epoch: this.ledger.getScopeEpoch(s),
+            wrappedKey,
+            ts: Date.now(),
+            actorPubKeyId: this.identity.pubKeyId,
+          });
+          await this.appendLedgerOp(wrapOp);
+          opsToSend.push(wrapOp);
+        }
       }
     }
 
-    for (const m of this.ledger.getMembers()) {
-      if (m.pubKeyId === this.identity.pubKeyId) continue;
-      if (this.ledger.getEffectivePathPermission(m.pubKeyId, scopePath) === "none") continue;
-      const wrappedKey = await wrapCekForPeer(
-        this.identity.ecdhPrivateJwk,
-        this.identity.ecdhPublicJwk,
-        m.ecdhJwk,
-        scopeKey
-      );
-      const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
-        opId: crypto.randomUUID(),
-        seq: this.ledger.getNextSeq(),
-        op: "wrap_scope_key",
-        targetPubKeyId: m.pubKeyId,
-        scopePath,
-        epoch: newEpoch,
-        wrappedKey,
-        ts: Date.now(),
-        actorPubKeyId: this.identity.pubKeyId,
-      });
-      await this.appendLedgerOp(wrapOp);
-      opsToSend.push(wrapOp);
-    }
-
-    // Also ensure target receives any deeper child scopeKeys they now inherit access to
-    for (const existingScope of this.ledger.getDefinedScopes()) {
-      if (existingScope === scopePath) continue;
-      const childKey = this.scopeKeys.get(existingScope)?.keyRaw;
-      if (!childKey) continue;
-      if (this.ledger.getEffectivePathPermission(targetPubKeyId, existingScope) === "none") continue;
-      const targetMember = this.ledger.getMember(targetPubKeyId);
-      if (!targetMember) continue;
-      const wrappedKey = await wrapCekForPeer(
-        this.identity.ecdhPrivateJwk,
-        this.identity.ecdhPublicJwk,
-        targetMember.ecdhJwk,
-        childKey
-      );
-      const wrapOp = await signLedgerOp(this.identity.signingPrivateJwk, {
-        opId: crypto.randomUUID(),
-        seq: this.ledger.getNextSeq(),
-        op: "wrap_scope_key",
-        targetPubKeyId,
-        scopePath: existingScope,
-        epoch: this.ledger.getScopeEpoch(existingScope),
-        wrappedKey,
-        ts: Date.now(),
-        actorPubKeyId: this.identity.pubKeyId,
-      });
-      await this.appendLedgerOp(wrapOp);
-      opsToSend.push(wrapOp);
-    }
-
-    this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
+    this.broadcastLedgerOps(opsToSend);
     this.onUiUpdate();
+    if (needsOwnerSave) void this.onSaveConfig();
   }
 
   public async reassignMemberManager(targetPubKeyId: string, newParentPubKeyId: string) {
@@ -643,7 +721,7 @@ export class ShareSession {
     }
 
     if (this.isOwner()) await this.onSaveConfig();
-    this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
+    this.broadcastLedgerOps(opsToSend);
     this.onUiUpdate();
   }
 
@@ -709,7 +787,7 @@ export class ShareSession {
     }
 
     if (this.isOwner()) await this.onSaveConfig();
-    this.room?.broadcast({ kind: "ledger_ops", ops: opsToSend });
+    this.broadcastLedgerOps(opsToSend);
     for (const m of this.ledger.getMembers()) {
       if (!this.ledger.isActiveMember(m.pubKeyId)) {
         this.room?.disconnectPubKey(m.pubKeyId);
@@ -747,12 +825,12 @@ export class ShareSession {
           }
         }
         const unlocked = await this.unwrapMyScopeKeys();
+        this.onUiUpdate();
         if (unlocked) {
           this.requestAllDocSyncs(remotePeerId);
           this.broadcastAllAwareness(remotePeerId);
         }
-        await this.reconcileManifestToDisk(remotePeerId);
-        this.onUiUpdate();
+        void this.reconcileManifestToDisk(unlocked ? remotePeerId : undefined);
       }
       return;
     }
@@ -1534,7 +1612,7 @@ export class ShareSession {
         const entry = await this.ensureNoteDoc(meta.docId, relPath, true);
         const localText = entry.doc.getText("content").toString();
 
-        if (!existedBefore || specificPeerId || ((meta.size ?? 0) > 0 && localText.length === 0)) {
+        if (!existedBefore || (specificPeerId && localText.length === 0) || ((meta.size ?? 0) > 0 && localText.length === 0)) {
           this.requestDocSyncFromPeers(meta.docId, specificPeerId);
         }
 

@@ -529,7 +529,7 @@ export default class P2PCollabPlugin extends Plugin {
       () => this.settings.displayName || "Peer",
       () => this.saveSettings(),
       () => {
-        this.scheduleSidebarRefresh();
+        this.refreshSidebars();
         void this.rebindAllEditors();
       },
       (item) => {
