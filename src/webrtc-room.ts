@@ -41,6 +41,7 @@ export type RoomWireMessage =
       sig: string;
     }
   | { kind: "blob_req"; relPath: string; sha256: string }
+  | { kind: "blob_missing"; relPath: string; sha256: string }
   | {
       kind: "blob_chunk";
       transferId: string;

@@ -328,6 +328,13 @@ export default class P2PCollabPlugin extends Plugin {
       .slice(0, 15);
   }
 
+  public async forceRescanAll() {
+    for (const s of this.sessions.values()) {
+      await s.forceRescan();
+    }
+    new Notice("Rescanned & requested missing files.");
+  }
+
   public clearCompletedTransfers() {
     for (const [id, t] of this.transfers.entries()) {
       if (t.status === "done") this.transfers.delete(id);

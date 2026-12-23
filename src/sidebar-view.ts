@@ -339,8 +339,15 @@ export class SharesSidebarView extends ItemView {
     headerRow.style.marginTop = "6px";
     headerRow.createDiv({ text: "Transfers", cls: "p2p-section-header" });
 
+    const trBtns = headerRow.createDiv({ cls: "p2p-row-actions" });
+    const rescanBtn = trBtns.createEl("button", {
+      text: "Rescan",
+      cls: "p2p-btn-subtle",
+    });
+    rescanBtn.onclick = () => void this.plugin.forceRescanAll();
+
     if (transfers.some((t) => t.status === "done")) {
-      const clearBtn = headerRow.createEl("button", {
+      const clearBtn = trBtns.createEl("button", {
         text: "Clear",
         cls: "p2p-btn-subtle p2p-btn-muted",
       });

@@ -119,6 +119,8 @@ export class ShareSession {
   private pendingBlobReq = new Set<string>();
   private blobQueue: Array<{ relPath: string; sha256: string; peerId?: string }> = [];
   private activeBlobDownloads = 0;
+  private blobReqSentAt = new Map<string, number>();
+  private blobWatchdog: number | null = null;
   private lastManifestBump = new Map<string, number>();
   private activeCrdtSends = 0;
   private lastSyncedBlobSize = new Map<string, number>();
@@ -276,6 +278,7 @@ export class ShareSession {
     if (this.config.enabled) {
       this.connectRoom();
     }
+    this.blobWatchdog = window.setInterval(() => this.sweepStalledBlobs(), 4000);
 
     if (this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
       try {
@@ -329,7 +332,14 @@ export class ShareSession {
           void this.handleWireMessage(remotePeerId, msg);
         },
         onPeersChanged: (count) => {
+          const wasZero = this.peerCount === 0;
           this.peerCount = count;
+          if (wasZero && count > 0) {
+            this.blobReqSentAt.clear();
+            this.pendingBlobReq.clear();
+            this.activeBlobDownloads = 0;
+            this.pumpBlobQueue();
+          }
           this.onUiUpdate();
         },
       }
@@ -964,7 +974,28 @@ export class ShareSession {
       return;
     }
 
+    if (msg.kind === "blob_missing") {
+      this.blobReqSentAt.delete(msg.relPath);
+      this.pendingBlobReq.delete(msg.relPath);
+      this.activeBlobDownloads = Math.max(0, this.activeBlobDownloads - 1);
+      this.onTransferUpdate({
+        id: `req-blob-${msg.relPath}`,
+        shareId: this.config.shareId,
+        shareName: this.config.name,
+        fileName: fileNameFromRel(msg.relPath, this.config.name),
+        direction: "download",
+        targetLabel: `unavailable on peer`,
+        totalBytes: 0,
+        completedBytes: 0,
+        status: "done",
+        updatedAt: Date.now(),
+      });
+      this.pumpBlobQueue();
+      return;
+    }
+
     if (msg.kind === "blob_chunk") {
+      this.blobReqSentAt.set(msg.relPath, Date.now());
       if (this.ledger.getEffectivePathPermission(msg.authorPubKeyId, msg.relPath) !== "write") return;
       if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, msg.relPath) === "none") return;
 
@@ -997,7 +1028,7 @@ export class ShareSession {
         const vaultDest = this.resolveVaultPath(msg.relPath);
         const complete = acc.received === acc.totalChunks;
         this.onTransferUpdate({
-          id: msg.transferId,
+          id: `req-blob-${msg.relPath}`,
           shareId: this.config.shareId,
           shareName: this.config.name,
           fileName: fileNameFromRel(msg.relPath, this.config.name),
@@ -1011,6 +1042,7 @@ export class ShareSession {
 
         if (complete) {
           this.incomingBlobChunks.delete(msg.transferId);
+          this.blobReqSentAt.delete(msg.relPath);
           this.pendingBlobReq.delete(msg.relPath);
           this.activeBlobDownloads = Math.max(0, this.activeBlobDownloads - 1);
           this.pumpBlobQueue();
@@ -1162,6 +1194,48 @@ export class ShareSession {
     return entries;
   }
 
+    private sweepStalledBlobs() {
+    if (this.destroyed) return;
+    const now = Date.now();
+    let freed = false;
+    for (const [relPath, ts] of this.blobReqSentAt.entries()) {
+      if (now - ts > 12000) {
+        this.blobReqSentAt.delete(relPath);
+        this.pendingBlobReq.delete(relPath);
+        this.activeBlobDownloads = Math.max(0, this.activeBlobDownloads - 1);
+        freed = true;
+      }
+    }
+    if (freed || (this.activeBlobDownloads < 2 && this.blobQueue.length > 0)) {
+      this.pumpBlobQueue();
+    }
+  }
+
+  public async forceRescan() {
+    this.blobReqSentAt.clear();
+    this.pendingBlobReq.clear();
+    this.blobQueue = [];
+    this.activeBlobDownloads = 0;
+    this.pendingSyncReq.clear();
+
+    if (this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
+      try {
+        await this.scanLocalDiskOnStartup();
+      } catch (err) {
+        console.error("P2P rescan error:", err);
+      }
+    }
+
+    const peers = this.room?.getOpenPeerIds() ?? [];
+    for (const pid of peers) {
+      this.broadcastLedgerOps(this.ledger.getOps(), pid);
+      this.requestAllDocSyncs(pid);
+    }
+    await this.unwrapMyScopeKeys();
+    await this.reconcileManifestToDisk(peers[0]);
+    this.onUiUpdate();
+  }
+
   private pumpBlobQueue() {
     if (!this.room) return;
     const openPeers = this.room.getOpenPeerIds();
@@ -1173,7 +1247,21 @@ export class ShareSession {
       const targetPeer =
         next.peerId && openPeers.includes(next.peerId) ? next.peerId : openPeers[0];
       this.pendingBlobReq.add(next.relPath);
+      this.blobReqSentAt.set(next.relPath, Date.now());
       this.activeBlobDownloads++;
+      const meta = this.filesMap.get(next.relPath);
+      this.onTransferUpdate({
+        id: `req-blob-${next.relPath}`,
+        shareId: this.config.shareId,
+        shareName: this.config.name,
+        fileName: fileNameFromRel(next.relPath, this.config.name),
+        direction: "download",
+        targetLabel: `to ${this.resolveVaultPath(next.relPath)}`,
+        totalBytes: meta?.size ?? 0,
+        completedBytes: 0,
+        status: "active",
+        updatedAt: Date.now(),
+      });
       this.room.sendTo(targetPeer, {
         kind: "blob_req",
         relPath: next.relPath,
@@ -1341,16 +1429,25 @@ export class ShareSession {
   private async sendBlobToPeer(remotePeerId: string, relPath: string, expectedSha: string) {
     if (!this.config.localPath) return;
     const keyInfo = this.getKeyAndScopeForRelPath(relPath);
-    if (!keyInfo) return;
+    if (!keyInfo) {
+      this.room?.sendTo(remotePeerId, { kind: "blob_missing", relPath, sha256: expectedSha });
+      return;
+    }
 
     const vaultPath = this.resolveVaultPath(relPath);
     const abs = this.app.vault.getAbstractFileByPath(vaultPath);
-    if (!(abs instanceof TFile)) return;
+    if (!(abs instanceof TFile)) {
+      this.room?.sendTo(remotePeerId, { kind: "blob_missing", relPath, sha256: expectedSha });
+      return;
+    }
 
     const buf = await this.app.vault.readBinary(abs);
     const bytes = new Uint8Array(buf);
     const digest = await sha256Hex(bytes);
-    if (digest !== expectedSha) return;
+    if (digest !== expectedSha) {
+      this.room?.sendTo(remotePeerId, { kind: "blob_missing", relPath, sha256: expectedSha });
+      return;
+    }
 
     const totalChunks = Math.max(1, Math.ceil(bytes.length / BLOB_CHUNK_BYTES));
     const transferId = `ul-blob-${crypto.randomUUID().slice(0, 8)}`;
@@ -1955,6 +2052,10 @@ export class ShareSession {
 
   public destroy() {
     this.destroyed = true;
+    if (this.blobWatchdog !== null) {
+      clearInterval(this.blobWatchdog);
+      this.blobWatchdog = null;
+    }
     for (const timer of this.diskFlushTimers.values()) clearTimeout(timer);
     this.diskFlushTimers.clear();
     this.room?.destroy();
