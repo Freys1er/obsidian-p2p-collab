@@ -158,6 +158,11 @@ export class ShareSession {
     this.room?.forceReconnect();
   }
 
+    public getSignalStatusLabel(): string {
+    const st = this.room?.getSignalState() ?? "closed";
+    return st === "open" ? "WS ok" : st === "connecting" ? "WS connecting" : "WS offline";
+  }
+
   public getPeerCount(): number {
     return this.peerCount;
   }
@@ -258,10 +263,6 @@ export class ShareSession {
       }
     }
 
-    if (this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
-      await this.scanLocalDiskOnStartup();
-    }
-
     this.filesMap.observe(() => {
       void this.reconcileManifestToDisk();
     });
@@ -273,6 +274,14 @@ export class ShareSession {
 
     if (this.config.enabled) {
       this.connectRoom();
+    }
+
+    if (this.ledger.hasAnyWritePermission(this.identity.pubKeyId)) {
+      try {
+        await this.scanLocalDiskOnStartup();
+      } catch (err) {
+        console.error("P2P startup scan error:", err);
+      }
     }
     this.onUiUpdate();
   }

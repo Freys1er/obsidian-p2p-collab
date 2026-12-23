@@ -2,8 +2,8 @@ import type { LedgerOp, StoredIdentity } from "./types";
 
 type SignalPayload =
   | { type: "hello"; from: string; nonce?: string; reply?: boolean }
-  | { type: "offer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
-  | { type: "answer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
+  | { type: "offer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit }
+  | { type: "answer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit }
   | { type: "ice"; from: string; to: string; candidate: RTCIceCandidateInit };
 
 export type RoomWireMessage =
@@ -82,17 +82,26 @@ export type RoomWireMessage =
       fromPubKeyId: string;
     };
 
+interface PeerEntry {
+  pc: RTCPeerConnection;
+  dc?: RTCDataChannel;
+  bulkDc?: RTCDataChannel;
+  pubKeyId?: string;
+  name?: string;
+  nonce?: string;
+  lastSeen: number;
+  pendingIce: RTCIceCandidateInit[];
+}
+
 export class WebRTCRoom {
   public readonly peerId = crypto.randomUUID();
   private sessionNonce = crypto.randomUUID().slice(0, 8);
-  private heartbeatTimer: number | null = null;
   private ws: WebSocket | null = null;
-  private peers = new Map<
-    string,
-    { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string; nonce?: string; lastSeen: number }
-  >();
+  private signalState: "connecting" | "open" | "closed" = "connecting";
+  private peers = new Map<string, PeerEntry>();
   private destroyed = false;
   private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
 
   constructor(
     private signalingUrl: string,
@@ -110,22 +119,45 @@ export class WebRTCRoom {
     window.addEventListener("online", this.onWake);
   }
 
+  public getSignalState(): "connecting" | "open" | "closed" {
+    return this.signalState;
+  }
+
   private connectSignaling() {
     if (this.destroyed) return;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
     const cleanUrl = this.signalingUrl.replace(/\/+$/, "");
+    let ws: WebSocket;
     try {
-      this.ws = new WebSocket(`${cleanUrl}/room/${encodeURIComponent(this.roomId)}`);
+      this.signalState = "connecting";
+      ws = new WebSocket(`${cleanUrl}/room/${encodeURIComponent(this.roomId)}`);
     } catch {
+      this.signalState = "closed";
       this.scheduleReconnect();
+      this.notifyCount();
       return;
     }
 
-    this.ws.onopen = () => {
-      this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws || this.destroyed) return;
+      this.signalState = "open";
+      this.notifyCount();
+      this.sendSignal({
+        type: "hello",
+        from: this.peerId,
+        nonce: this.sessionNonce,
+        reply: false,
+      });
     };
 
-    this.ws.onmessage = async (event) => {
-      if (typeof event.data !== "string") return;
+    ws.onmessage = async (event) => {
+      if (this.ws !== ws || typeof event.data !== "string") return;
       let msg: SignalPayload;
       try {
         msg = JSON.parse(event.data);
@@ -160,27 +192,68 @@ export class WebRTCRoom {
           existing.nonce = msg.nonce;
         }
       } else if (msg.type === "offer") {
+        const existing = this.peers.get(msg.from);
+        if (existing && (existing.pc.signalingState !== "stable" || (msg.nonce && existing.nonce && existing.nonce !== msg.nonce))) {
+          this.removePeer(msg.from);
+        }
         const peer = await this.createPeer(msg.from, false);
-        await peer.pc.setRemoteDescription(msg.sdp);
-        const answer = await peer.pc.createAnswer();
-        await peer.pc.setLocalDescription(answer);
-        this.sendSignal({ type: "answer", from: this.peerId, to: msg.from, sdp: answer });
+        if (msg.nonce) peer.nonce = msg.nonce;
+        try {
+          await peer.pc.setRemoteDescription(msg.sdp);
+          await this.flushPendingIce(peer);
+          const answer = await peer.pc.createAnswer();
+          await peer.pc.setLocalDescription(answer);
+          this.sendSignal({
+            type: "answer",
+            from: this.peerId,
+            to: msg.from,
+            nonce: this.sessionNonce,
+            sdp: answer,
+          });
+        } catch {
+          this.removePeer(msg.from);
+        }
       } else if (msg.type === "answer") {
         const peer = this.peers.get(msg.from);
         if (peer && peer.pc.signalingState === "have-local-offer") {
-          await peer.pc.setRemoteDescription(msg.sdp);
+          try {
+            await peer.pc.setRemoteDescription(msg.sdp);
+            await this.flushPendingIce(peer);
+          } catch {
+            this.removePeer(msg.from);
+          }
         }
       } else if (msg.type === "ice") {
         const peer = this.peers.get(msg.from);
-        if (peer) {
+        if (!peer) return;
+        if (peer.pc.remoteDescription) {
           await peer.pc.addIceCandidate(msg.candidate).catch(() => {});
+        } else {
+          peer.pendingIce.push(msg.candidate);
         }
       }
     };
 
-    this.ws.onclose = () => {
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      this.signalState = "closed";
+      this.notifyCount();
+    };
+
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.signalState = "closed";
+      this.notifyCount();
       this.scheduleReconnect();
     };
+  }
+
+  private async flushPendingIce(peer: PeerEntry) {
+    while (peer.pendingIce.length > 0 && peer.pc.remoteDescription) {
+      const cand = peer.pendingIce.shift()!;
+      await peer.pc.addIceCandidate(cand).catch(() => {});
+    }
   }
 
   private scheduleReconnect() {
@@ -188,7 +261,7 @@ export class WebRTCRoom {
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connectSignaling();
-    }, 4000);
+    }, 3500);
   }
 
   private sendSignal(payload: SignalPayload) {
@@ -197,16 +270,20 @@ export class WebRTCRoom {
     }
   }
 
-  private async createPeer(remoteId: string, initiator: boolean) {
+  private async createPeer(remoteId: string, initiator: boolean): Promise<PeerEntry> {
     const existing = this.peers.get(remoteId);
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+      iceServers: [
+        { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:stun.l.google.com:19302" },
+      ],
     });
-    const entry: { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string; nonce?: string; lastSeen: number } = {
+    const entry: PeerEntry = {
       pc,
       lastSeen: Date.now(),
+      pendingIce: [],
     };
     this.peers.set(remoteId, entry);
 
@@ -230,12 +307,15 @@ export class WebRTCRoom {
     const setupChannel = (dc: RTCDataChannel, isBulk = false) => {
       if (isBulk) entry.bulkDc = dc;
       else entry.dc = dc;
+
       dc.onopen = () => {
+        entry.lastSeen = Date.now();
         if (!isBulk) {
           this.notifyCount();
           this.callbacks.onPeerOpen(remoteId, dc);
         }
       };
+
       dc.onmessage = (e) => {
         if (typeof e.data !== "string") return;
         entry.lastSeen = Date.now();
@@ -253,6 +333,7 @@ export class WebRTCRoom {
           this.callbacks.onMessage(remoteId, parsed);
         } catch {}
       };
+
       dc.onclose = () => {
         if (!isBulk) this.removePeer(remoteId);
       };
@@ -265,7 +346,13 @@ export class WebRTCRoom {
       setupChannel(bulkDc, true);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      this.sendSignal({ type: "offer", from: this.peerId, to: remoteId, sdp: offer });
+      this.sendSignal({
+        type: "offer",
+        from: this.peerId,
+        to: remoteId,
+        nonce: this.sessionNonce,
+        sdp: offer,
+      });
     } else {
       pc.ondatachannel = (e) => setupChannel(e.channel, e.channel.label === "p2p-bulk");
     }
@@ -353,11 +440,17 @@ export class WebRTCRoom {
     if (this.destroyed) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.ws?.close();
+      const old = this.ws;
       this.ws = null;
+      old?.close();
       this.connectSignaling();
     } else {
-      this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
+      this.sendSignal({
+        type: "hello",
+        from: this.peerId,
+        nonce: this.sessionNonce,
+        reply: false,
+      });
     }
   };
 
@@ -366,14 +459,14 @@ export class WebRTCRoom {
     const now = Date.now();
     for (const [id, entry] of this.peers.entries()) {
       if (entry.dc?.readyState === "open") {
-        if (now - entry.lastSeen > 14000) {
+        if (now - entry.lastSeen > 20000) {
           this.removePeer(id);
           continue;
         }
         try {
           entry.dc.send(JSON.stringify({ kind: "ping" }));
         } catch {}
-      } else if (now - entry.lastSeen > 15000) {
+      } else if (now - entry.lastSeen > 20000) {
         this.removePeer(id);
       }
     }
@@ -385,20 +478,21 @@ export class WebRTCRoom {
     for (const id of Array.from(this.peers.keys())) {
       this.removePeer(id);
     }
-    this.ws?.close();
+    const old = this.ws;
     this.ws = null;
+    old?.close();
     this.connectSignaling();
   }
 
   public destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
     document.removeEventListener("visibilitychange", this.onWake);
     window.removeEventListener("online", this.onWake);
-    if (this.destroyed) return;
-    this.destroyed = true;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -406,6 +500,8 @@ export class WebRTCRoom {
     for (const id of Array.from(this.peers.keys())) {
       this.removePeer(id);
     }
-    this.ws?.close();
+    const old = this.ws;
+    this.ws = null;
+    old?.close();
   }
 }

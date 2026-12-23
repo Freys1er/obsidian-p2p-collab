@@ -301,7 +301,7 @@ export class SharesSidebarView extends ItemView {
     const peers = session.getPeerCount();
     const meta = row.createDiv({ cls: "p2p-share-meta" });
     meta.setText(
-      `${session.config.type === "folder" ? "Folder" : "File"} · ${session.config.localPath || "unmounted"} · ${peers > 0 ? `${peers} online` : "offline"}`
+      `${session.config.type === "folder" ? "Folder" : "File"} · ${session.config.localPath || "unmounted"} · ${peers > 0 ? `${peers} online` : session.getSignalStatusLabel()}`
     );
 
     const controls = row.createDiv({ cls: "p2p-row-actions" });
@@ -556,7 +556,7 @@ export class SharesSidebarView extends ItemView {
       container,
       session.config.name,
       () => this.setRoute({ page: "home" }),
-      `${session.config.localPath || "unmounted"} · ${session.getPeerCount()} peer(s) live`
+      `${session.config.localPath || "unmounted"} · ${session.getPeerCount()} peer(s) live · ${session.getSignalStatusLabel()}`
     );
     const syncRow = container.createDiv({ cls: "p2p-row-actions" });
     const syncBtn = syncRow.createEl("button", { text: "Sync / Reconnect", cls: "p2p-btn-subtle" });
