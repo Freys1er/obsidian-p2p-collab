@@ -77,7 +77,7 @@ export class WebRTCRoom {
   private ws: WebSocket | null = null;
   private peers = new Map<
     string,
-    { pc: RTCPeerConnection; dc?: RTCDataChannel; pubKeyId?: string; name?: string }
+    { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string }
   >();
   private destroyed = false;
   private reconnectTimer: number | null = null;
@@ -170,7 +170,7 @@ export class WebRTCRoom {
     const pc = new RTCPeerConnection({
       iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
     });
-    const entry: { pc: RTCPeerConnection; dc?: RTCDataChannel; pubKeyId?: string; name?: string } = {
+    const entry: { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string } = {
       pc,
     };
     this.peers.set(remoteId, entry);
@@ -192,11 +192,14 @@ export class WebRTCRoom {
       }
     };
 
-    const setupChannel = (dc: RTCDataChannel) => {
-      entry.dc = dc;
+    const setupChannel = (dc: RTCDataChannel, isBulk = false) => {
+      if (isBulk) entry.bulkDc = dc;
+      else entry.dc = dc;
       dc.onopen = () => {
-        this.notifyCount();
-        this.callbacks.onPeerOpen(remoteId, dc);
+        if (!isBulk) {
+          this.notifyCount();
+          this.callbacks.onPeerOpen(remoteId, dc);
+        }
       };
       dc.onmessage = (e) => {
         if (typeof e.data !== "string") return;
@@ -209,17 +212,21 @@ export class WebRTCRoom {
           this.callbacks.onMessage(remoteId, parsed);
         } catch {}
       };
-      dc.onclose = () => this.removePeer(remoteId);
+      dc.onclose = () => {
+        if (!isBulk) this.removePeer(remoteId);
+      };
     };
 
     if (initiator) {
       const dc = pc.createDataChannel("p2p-share", { ordered: true });
-      setupChannel(dc);
+      const bulkDc = pc.createDataChannel("p2p-bulk", { ordered: true });
+      setupChannel(dc, false);
+      setupChannel(bulkDc, true);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       this.sendSignal({ type: "offer", from: this.peerId, to: remoteId, sdp: offer });
     } else {
-      pc.ondatachannel = (e) => setupChannel(e.channel);
+      pc.ondatachannel = (e) => setupChannel(e.channel, e.channel.label === "p2p-bulk");
     }
 
     return entry;
@@ -243,8 +250,11 @@ export class WebRTCRoom {
 
   public sendTo(remotePeerId: string, msg: RoomWireMessage) {
     const entry = this.peers.get(remotePeerId);
-    if (entry?.dc?.readyState === "open") {
-      entry.dc.send(JSON.stringify(msg));
+    if (!entry) return;
+    const isBulk = msg.kind === "doc_chunk" || msg.kind === "blob_chunk" || msg.kind === "blob_req";
+    const ch = isBulk && entry.bulkDc?.readyState === "open" ? entry.bulkDc : entry.dc;
+    if (ch?.readyState === "open") {
+      ch.send(JSON.stringify(msg));
     }
   }
 
@@ -276,6 +286,7 @@ export class WebRTCRoom {
   private removePeer(remoteId: string) {
     const entry = this.peers.get(remoteId);
     if (!entry) return;
+    entry.bulkDc?.close();
     entry.dc?.close();
     entry.pc.close();
     this.peers.delete(remoteId);

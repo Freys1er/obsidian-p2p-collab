@@ -134,7 +134,8 @@ export class ShareSession {
     private onSaveConfig: () => Promise<void>,
     private onUiUpdate: () => void,
     private onTransferUpdate: (item: TransferItem) => void,
-    private onActiveEditorCheck: (vaultPath: string) => boolean
+    private onActiveEditorCheck: (vaultPath: string) => boolean,
+    private onRemoteTextUpdated?: (vaultPath: string, text: string) => void
   ) {
     this.ledger = new PermissionLedger(config.ownerPubKeyId, config.ownerSigningJwk);
     this.ledgerPersist = new IndexeddbPersistence(`p2p-ledger-${config.shareId}`, this.ledgerDoc);
@@ -859,6 +860,7 @@ export class ShareSession {
             updatedAt: Date.now(),
           });
         }
+        this.onRemoteTextUpdated?.(vaultDest, entry.doc.getText("content").toString());
         this.scheduleDiskFlush(actualRel, entry.doc);
       }
     } catch {}

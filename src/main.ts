@@ -467,6 +467,15 @@ export default class P2PCollabPlugin extends Plugin {
     void this.rebindAllEditors();
   }
 
+  private refreshReadingViewsForPath(vaultPath: string, text: string) {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file?.path === vaultPath && view.getMode() === "preview") {
+        view.setViewData(text, false);
+      }
+    }
+  }
+
   private isLiveMarkdownEditorOpen(vaultPath: string): boolean {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
@@ -527,7 +536,8 @@ export default class P2PCollabPlugin extends Plugin {
         this.transfers.set(item.id, item);
         this.scheduleSidebarRefresh();
       },
-      (vaultPath) => this.isLiveMarkdownEditorOpen(vaultPath)
+      (vaultPath) => this.isLiveMarkdownEditorOpen(vaultPath),
+      (vaultPath, text) => this.refreshReadingViewsForPath(vaultPath, text)
     );
     this.sessions.set(cfg.shareId, session);
     await session.start();
