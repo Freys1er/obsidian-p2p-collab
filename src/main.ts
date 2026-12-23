@@ -1,4 +1,13 @@
-import { MarkdownView, Notice, Platform, Plugin, TFile, TFolder, normalizePath } from "obsidian";
+import {
+  MarkdownView,
+  Notice,
+  Platform,
+  Plugin,
+  TFile,
+  TFolder,
+  WorkspaceLeaf,
+  normalizePath,
+} from "obsidian";
 import { Compartment, EditorState, Extension, StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
@@ -24,7 +33,9 @@ export default class P2PCollabPlugin extends Plugin {
   private collabCompartment = new Compartment();
   private sessions = new Map<string, ShareSession>();
   private transfers = new Map<string, TransferItem>();
-  private boundViews = new WeakMap<EditorView, { key: string; filePath: string }>();
+  private boundViews = new WeakMap<EditorView, { key: string; filePath: string; canWrite: boolean }>();
+  private forcingPreview = new WeakSet<WorkspaceLeaf>();
+  private lastReadOnlyNotice = 0;
   private inbox: InboxManager | null = null;
   private statusEl: HTMLElement | null = null;
   private renderTimer: number | null = null;
@@ -461,12 +472,43 @@ export default class P2PCollabPlugin extends Plugin {
       const view = leaf.view;
       if (view instanceof MarkdownView && view.file?.path === vaultPath) {
         const cm = (view.editor as unknown as { cm?: EditorView })?.cm;
-        if (cm && this.boundViews.has(cm)) {
+        const bound = cm ? this.boundViews.get(cm) : undefined;
+        // Only skip disk flushes when an editor is actively in Editing mode with Write access
+        if (bound && bound.canWrite && view.getMode() === "source") {
           return true;
         }
       }
     }
     return false;
+  }
+
+  private isPathInsideAnyShare(vaultPath: string): boolean {
+    for (const s of this.sessions.values()) {
+      const clean = normalizePath(vaultPath);
+      const root = normalizePath(s.config.localPath);
+      if (clean === root || s.resolveRelPath(vaultPath) !== null) return true;
+    }
+    return false;
+  }
+
+  private async makeEditableCopy(sourceFile: TFile) {
+    const content = await this.app.vault.read(sourceFile);
+    const useSubfolder = this.isPathInsideAnyShare(`${sourceFile.basename} (Copy).md`);
+    const prefix = useSubfolder ? "Local Copies/" : "";
+    if (useSubfolder && !this.app.vault.getAbstractFileByPath("Local Copies")) {
+      await this.app.vault.createFolder("Local Copies").catch(() => {});
+    }
+
+    let n = 1;
+    let destPath = normalizePath(`${prefix}${sourceFile.basename} (Copy).md`);
+    while (this.app.vault.getAbstractFileByPath(destPath)) {
+      n++;
+      destPath = normalizePath(`${prefix}${sourceFile.basename} (Copy ${n}).md`);
+    }
+
+    const created = await this.app.vault.create(destPath, content);
+    await this.app.workspace.getLeaf("tab").openFile(created);
+    new Notice(`Created editable copy: ${destPath}`);
   }
 
   private async startSession(cfg: ShareConfig) {
@@ -499,7 +541,7 @@ export default class P2PCollabPlugin extends Plugin {
     }
   }
 
-  private updateReadOnlyBanner(view: MarkdownView, showReadOnly: boolean) {
+  private updateReadOnlyBanner(view: MarkdownView, showReadOnly: boolean, file?: TFile) {
     const existing = view.containerEl.querySelector(".p2p-readonly-banner");
     if (!showReadOnly) {
       existing?.remove();
@@ -508,10 +550,44 @@ export default class P2PCollabPlugin extends Plugin {
     if (existing) return;
     const content = view.containerEl.querySelector(".view-content");
     if (!content) return;
+
     const banner = document.createElement("div");
     banner.className = "p2p-readonly-banner";
-    banner.textContent = "Read-Only Share — local edits stay private and will not sync";
+
+    const msg = document.createElement("span");
+    msg.textContent = "Read-Only Share — edits disabled. Make a copy to edit.";
+    banner.appendChild(msg);
+
+    if (file) {
+      const btn = document.createElement("button");
+      btn.className = "p2p-btn-subtle p2p-copy-btn";
+      btn.textContent = "Make a Copy";
+      btn.onclick = () => void this.makeEditableCopy(file);
+      banner.appendChild(btn);
+    }
+
     content.prepend(banner);
+  }
+
+  private async forceReadingView(leaf: WorkspaceLeaf) {
+    if (this.forcingPreview.has(leaf)) return;
+    this.forcingPreview.add(leaf);
+    try {
+      const viewState = leaf.getViewState();
+      if (viewState.state?.mode !== "preview") {
+        const now = Date.now();
+        if (now - this.lastReadOnlyNotice > 1800) {
+          this.lastReadOnlyNotice = now;
+          new Notice("Read-Only Share: make a copy to edit.");
+        }
+        await leaf.setViewState({
+          ...viewState,
+          state: { ...(viewState.state || {}), mode: "preview" },
+        });
+      }
+    } finally {
+      this.forcingPreview.delete(leaf);
+    }
   }
 
   private async rebindAllEditors() {
@@ -541,34 +617,48 @@ export default class P2PCollabPlugin extends Plugin {
             this.dispatchCollab(cm, []);
           }
 
-          const yStr = binding.ytext.toString();
-          if (cm.state.doc.toString() !== yStr) {
-            view.editor.setValue(yStr);
-          }
-
-          const guardFilter = EditorState.transactionFilter.of((tr) => {
-            if (tr.docChanged && view.file?.path !== boundFilePath) {
-              this.boundViews.delete(cm);
-              return [tr, { effects: this.collabCompartment.reconfigure([]) }];
+          if (!binding.canWrite) {
+            // Strictly lock CM6 read-only (no yCollab writing)
+            const readOnlyExt: Extension = [
+              EditorState.readOnly.of(true),
+              EditorView.editable.of(false),
+            ];
+            this.boundViews.set(cm, { key, filePath: boundFilePath, canWrite: false });
+            this.dispatchCollab(cm, readOnlyExt);
+          } else {
+            const yStr = binding.ytext.toString();
+            if (cm.state.doc.toString() !== yStr) {
+              view.editor.setValue(yStr);
             }
-            return tr;
-          });
 
-          const undoManager = new Y.UndoManager(binding.ytext);
-          const ext: Extension = [
-            guardFilter,
-            yCollab(binding.ytext, binding.awareness, { undoManager }),
-            liveMouseExtension(binding.awareness),
-          ];
-          this.boundViews.set(cm, { key, filePath: boundFilePath });
-          this.dispatchCollab(cm, ext);
+            const guardFilter = EditorState.transactionFilter.of((tr) => {
+              if (tr.docChanged && view.file?.path !== boundFilePath) {
+                this.boundViews.delete(cm);
+                return [tr, { effects: this.collabCompartment.reconfigure([]) }];
+              }
+              return tr;
+            });
+
+            const undoManager = new Y.UndoManager(binding.ytext);
+            const ext: Extension = [
+              guardFilter,
+              yCollab(binding.ytext, binding.awareness, { undoManager }),
+              liveMouseExtension(binding.awareness),
+            ];
+            this.boundViews.set(cm, { key, filePath: boundFilePath, canWrite: true });
+            this.dispatchCollab(cm, ext);
+          }
         }
 
-        this.updateReadOnlyBanner(view, !binding.canWrite);
+        if (!binding.canWrite && view.getMode() !== "preview") {
+          void this.forceReadingView(leaf);
+        }
+
+        this.updateReadOnlyBanner(view, !binding.canWrite, view.file);
 
         if (view === activeView) {
           if (!binding.canWrite) {
-            activeStatus = `P2P: Read-Only · live cursors on (${session.getPeerCount()} live)`;
+            activeStatus = `P2P: Read-Only (${session.getPeerCount()} live)`;
           } else {
             activeStatus = `P2P: ${binding.permLabel} · live cursors on (${session.getPeerCount()} live)`;
           }
