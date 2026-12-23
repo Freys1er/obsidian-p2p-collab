@@ -119,6 +119,10 @@ export class ShareSession {
   private blobQueue: Array<{ relPath: string; sha256: string; peerId?: string }> = [];
   private activeBlobDownloads = 0;
   private lastManifestBump = new Map<string, number>();
+  private activeCrdtSends = 0;
+  private lastSyncedBlobSize = new Map<string, number>();
+  private reconciling = false;
+  private reconcileQueued = false;
   private lastSyncedBlobSha = new Map<string, string>();
   private mouseListeners = new Map<string, Set<(p: RemoteMousePayload) => void>>();
 
@@ -1279,7 +1283,12 @@ export class ShareSession {
 
     const totalChunks = Math.ceil(enc.ciphertextB64.length / CHUNK_CHARS);
     const transferId = `ul-${docId}-${crypto.randomUUID().slice(0, 8)}`;
+    this.activeCrdtSends++;
+    try {
     for (let i = 0; i < totalChunks; i++) {
+      for (const peerId of targets) {
+        await this.room?.waitForLowBuffer(peerId, false, 65536);
+      }
       const slice = enc.ciphertextB64.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS);
       const chunkMsg: RoomWireMessage = {
         kind: "doc_chunk",
@@ -1314,6 +1323,9 @@ export class ShareSession {
         });
       }
     }
+    } finally {
+      this.activeCrdtSends = Math.max(0, this.activeCrdtSends - 1);
+    }
   }
 
   private async sendBlobToPeer(remotePeerId: string, relPath: string, expectedSha: string) {
@@ -1336,6 +1348,11 @@ export class ShareSession {
 
     let sentBytes = 0;
     for (let i = 0; i < totalChunks; i++) {
+      if (this.destroyed) return;
+      while (this.activeCrdtSends > 0 && !this.destroyed) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await this.room?.waitForLowBuffer(remotePeerId, true, 49152);
       const slice = bytes.subarray(i * BLOB_CHUNK_BYTES, (i + 1) * BLOB_CHUNK_BYTES);
       const enc = await encryptBytes(keyInfo.keyRaw, slice);
       const sigPayload = `blob:${digest}:${i}:${totalChunks}:${enc.ivB64}:${enc.ciphertextB64}`;
@@ -1587,6 +1604,7 @@ export class ShareSession {
         const buf = await this.app.vault.readBinary(file);
         const digest = await sha256Hex(new Uint8Array(buf));
         this.lastSyncedBlobSha.set(file.path, digest);
+        this.lastSyncedBlobSize.set(file.path, buf.byteLength);
         if (!existingMeta || existingMeta.deleted || existingMeta.sha256 !== digest) {
           this.filesMap.set(relPath, {
             kind: "blob",
@@ -1619,6 +1637,14 @@ export class ShareSession {
 
   public async reconcileManifestToDisk(specificPeerId?: string) {
     if (!this.config.localPath) return;
+    if (this.reconciling) {
+      this.reconcileQueued = true;
+      return;
+    }
+    this.reconciling = true;
+    try {
+    do {
+      this.reconcileQueued = false;
 
     for (const [relPath, meta] of this.filesMap.entries()) {
       const vaultPath = this.resolveVaultPath(relPath);
@@ -1674,11 +1700,19 @@ export class ShareSession {
         const existing = this.app.vault.getAbstractFileByPath(vaultPath);
         let needsDownload = true;
         if (existing instanceof TFile) {
-          const buf = await this.app.vault.readBinary(existing);
-          const localSha = await sha256Hex(new Uint8Array(buf));
-          if (localSha === meta.sha256) {
-            this.lastSyncedBlobSha.set(vaultPath, localSha);
+          if (
+            this.lastSyncedBlobSha.get(vaultPath) === meta.sha256 &&
+            this.lastSyncedBlobSize.get(vaultPath) === existing.stat.size
+          ) {
             needsDownload = false;
+          } else {
+            const buf = await this.app.vault.readBinary(existing);
+            const localSha = await sha256Hex(new Uint8Array(buf));
+            this.lastSyncedBlobSha.set(vaultPath, localSha);
+            this.lastSyncedBlobSize.set(vaultPath, buf.byteLength);
+            if (localSha === meta.sha256) {
+              needsDownload = false;
+            }
           }
         }
         if (
@@ -1690,6 +1724,10 @@ export class ShareSession {
           this.pumpBlobQueue();
         }
       }
+    }
+    } while (this.reconcileQueued && !this.destroyed);
+    } finally {
+      this.reconciling = false;
     }
   }
 
@@ -1791,6 +1829,7 @@ export class ShareSession {
         await this.app.vault.createBinary(vaultPath, ab);
       }
       this.lastSyncedBlobSha.set(vaultPath, remoteSha);
+      this.lastSyncedBlobSize.set(vaultPath, bytes.length);
     } finally {
       window.setTimeout(() => this.writingPaths.delete(vaultPath), 200);
     }

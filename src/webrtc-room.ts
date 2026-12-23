@@ -289,10 +289,21 @@ export class WebRTCRoom {
     return out;
   }
 
+  public async waitForLowBuffer(remotePeerId: string, isBulk: boolean, maxBytes = 49152) {
+    const entry = this.peers.get(remotePeerId);
+    const ch = isBulk && entry?.bulkDc?.readyState === "open" ? entry.bulkDc : entry?.dc;
+    if (!ch || ch.readyState !== "open") return;
+    let tries = 0;
+    while (ch.readyState === "open" && ch.bufferedAmount > maxBytes && tries < 100 && !this.destroyed) {
+      tries++;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
   public sendTo(remotePeerId: string, msg: RoomWireMessage) {
     const entry = this.peers.get(remotePeerId);
     if (!entry) return;
-    const isBulk = msg.kind === "doc_chunk" || msg.kind === "blob_chunk" || msg.kind === "blob_req";
+    const isBulk = msg.kind === "blob_chunk" || msg.kind === "blob_req";
     const ch = isBulk && entry.bulkDc?.readyState === "open" ? entry.bulkDc : entry.dc;
     if (ch?.readyState === "open") {
       ch.send(JSON.stringify(msg));
