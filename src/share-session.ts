@@ -116,6 +116,9 @@ export class ShareSession {
   >();
   private pendingSyncReq = new Set<string>();
   private pendingBlobReq = new Set<string>();
+  private blobQueue: Array<{ relPath: string; sha256: string; peerId?: string }> = [];
+  private activeBlobDownloads = 0;
+  private lastManifestBump = new Map<string, number>();
   private lastSyncedBlobSha = new Map<string, string>();
   private mouseListeners = new Map<string, Set<(p: RemoteMousePayload) => void>>();
 
@@ -161,7 +164,7 @@ export class ShareSession {
 
   public getAllShareRelPaths(): string[] {
     const out = new Set<string>(["."]);
-    for (const [relPath, meta] of this.filesMap.entries()) {
+    for (const [relPath, meta] of this.getSortedManifestEntries()) {
       if (meta.deleted) continue;
       out.add(relPath);
       const parts = relPath.split("/");
@@ -995,6 +998,8 @@ export class ShareSession {
         if (complete) {
           this.incomingBlobChunks.delete(msg.transferId);
           this.pendingBlobReq.delete(msg.relPath);
+          this.activeBlobDownloads = Math.max(0, this.activeBlobDownloads - 1);
+          this.pumpBlobQueue();
           const merged = new Uint8Array(msg.totalBytes);
           let offset = 0;
           for (const ch of acc.chunks) {
@@ -1128,6 +1133,41 @@ export class ShareSession {
     });
   }
 
+    private getSortedManifestEntries(): Array<[string, FileMeta]> {
+    const entries = Array.from(this.filesMap.entries());
+    entries.sort(([relA, a], [relB, b]) => {
+      if (a.deleted !== b.deleted) return a.deleted ? 1 : -1;
+      const openA = this.onActiveEditorCheck(this.resolveVaultPath(relA)) ? 1 : 0;
+      const openB = this.onActiveEditorCheck(this.resolveVaultPath(relB)) ? 1 : 0;
+      if (openA !== openB) return openB - openA;
+      const kindA = (a.kind ?? "crdt") === "crdt" ? 1 : 0;
+      const kindB = (b.kind ?? "crdt") === "crdt" ? 1 : 0;
+      if (kindA !== kindB) return kindB - kindA;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+    return entries;
+  }
+
+  private pumpBlobQueue() {
+    if (!this.room) return;
+    const openPeers = this.room.getOpenPeerIds();
+    if (openPeers.length === 0) return;
+
+    while (this.activeBlobDownloads < 2 && this.blobQueue.length > 0) {
+      const next = this.blobQueue.shift()!;
+      if (this.pendingBlobReq.has(next.relPath)) continue;
+      const targetPeer =
+        next.peerId && openPeers.includes(next.peerId) ? next.peerId : openPeers[0];
+      this.pendingBlobReq.add(next.relPath);
+      this.activeBlobDownloads++;
+      this.room.sendTo(targetPeer, {
+        kind: "blob_req",
+        relPath: next.relPath,
+        sha256: next.sha256,
+      });
+    }
+  }
+
   private requestAllDocSyncs(remotePeerId: string) {
     if (!this.scopeKeys.has(MANIFEST_SCOPE)) return;
     this.room?.sendTo(remotePeerId, {
@@ -1135,13 +1175,15 @@ export class ShareSession {
       docId: META_DOC_ID,
       svB64: uint8ToBase64(Y.encodeStateVector(this.metaDoc)),
     });
-    for (const [docId, entry] of this.noteDocs.entries()) {
-      const rel = this.findRelPathByDocId(docId);
-      if (!rel || this.ledger.getEffectivePathPermission(this.identity.pubKeyId, rel) === "none") continue;
-      this.pendingSyncReq.add(docId);
+    for (const [rel, meta] of this.getSortedManifestEntries()) {
+      if (meta.deleted || (meta.kind ?? "crdt") !== "crdt") continue;
+      const entry = this.noteDocs.get(meta.docId);
+      if (!entry) continue;
+      if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, rel) === "none") continue;
+      this.pendingSyncReq.add(meta.docId);
       this.room?.sendTo(remotePeerId, {
         kind: "doc_sync_req",
-        docId,
+        docId: meta.docId,
         svB64: uint8ToBase64(Y.encodeStateVector(entry.doc)),
       });
     }
@@ -1389,6 +1431,15 @@ export class ShareSession {
       if (this.ledger.getEffectivePathPermission(this.identity.pubKeyId, curRel) === "write") {
         const scopePath = this.ledger.getEncryptionScopeFor(curRel);
         void this.sendDocUpdateOrChunks(docId, curRel, scopePath, update);
+        const now = Date.now();
+        const lastBump = this.lastManifestBump.get(curRel) ?? 0;
+        if (now - lastBump > 15000) {
+          this.lastManifestBump.set(curRel, now);
+          const meta = this.filesMap.get(curRel);
+          if (meta && !meta.deleted) {
+            this.filesMap.set(curRel, { ...meta, updatedAt: now });
+          }
+        }
       }
     });
 
@@ -1630,16 +1681,13 @@ export class ShareSession {
             needsDownload = false;
           }
         }
-        if (needsDownload && !this.pendingBlobReq.has(relPath) && this.room) {
-          const peers = specificPeerId ? [specificPeerId] : this.room.getOpenPeerIds();
-          if (peers.length > 0) {
-            this.pendingBlobReq.add(relPath);
-            this.room.sendTo(peers[0], {
-              kind: "blob_req",
-              relPath,
-              sha256: meta.sha256,
-            });
-          }
+        if (
+          needsDownload &&
+          !this.pendingBlobReq.has(relPath) &&
+          !this.blobQueue.some((q) => q.relPath === relPath)
+        ) {
+          this.blobQueue.push({ relPath, sha256: meta.sha256, peerId: specificPeerId });
+          this.pumpBlobQueue();
         }
       }
     }
