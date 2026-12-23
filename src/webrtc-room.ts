@@ -1,7 +1,7 @@
 import type { LedgerOp, StoredIdentity } from "./types";
 
 type SignalPayload =
-  | { type: "hello"; from: string; nonce?: string }
+  | { type: "hello"; from: string; nonce?: string; reply?: boolean }
   | { type: "offer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: "answer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: "ice"; from: string; to: string; candidate: RTCIceCandidateInit };
@@ -136,15 +136,23 @@ export class WebRTCRoom {
       if ("to" in msg && msg.to !== this.peerId) return;
 
       if (msg.type === "hello") {
-        const existing = this.peers.get(msg.from);
+        let existing = this.peers.get(msg.from);
         if (existing) {
-          const nonceChanged = msg.nonce && existing.nonce && existing.nonce !== msg.nonce;
-          const notOpen = existing.dc?.readyState !== "open";
-          if (nonceChanged || notOpen) {
+          const nonceChanged = Boolean(msg.nonce && existing.nonce && existing.nonce !== msg.nonce);
+          const deadState = ["failed", "closed", "disconnected"].includes(existing.pc.connectionState);
+          if (nonceChanged || deadState) {
             this.removePeer(msg.from);
+            existing = undefined;
           }
         }
-        this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
+        if (!msg.reply) {
+          this.sendSignal({
+            type: "hello",
+            from: this.peerId,
+            nonce: this.sessionNonce,
+            reply: true,
+          });
+        }
         if (this.peerId > msg.from && !this.peers.has(msg.from)) {
           const created = await this.createPeer(msg.from, true);
           if (msg.nonce) created.nonce = msg.nonce;
