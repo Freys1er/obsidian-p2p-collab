@@ -1,5 +1,12 @@
 import { sha256Hex, unwrapCekFromPeer, wrapCekForPeer } from "./crypto";
-import type { IncomingShare, PendingOffer, ShareLinkPayload, StoredIdentity } from "./types";
+import { SignalTransport } from "./signal-transport";
+import type {
+  IncomingShare,
+  PendingOffer,
+  ShareLinkPayload,
+  SignalingConfig,
+  StoredIdentity,
+} from "./types";
 
 type InboxWireMsg =
   | { type: "inbox_hello"; pubKeyId: string }
@@ -15,13 +22,12 @@ type InboxWireMsg =
   | { type: "share_ack"; shareId: string; from: string; to: string };
 
 export class InboxManager {
-  private myWs: WebSocket | null = null;
-  private outboxSockets = new Map<string, WebSocket>();
-  private reconnectTimer: number | null = null;
+  private myTransport: SignalTransport | null = null;
+  private outboxTransports = new Map<string, SignalTransport>();
   private destroyed = false;
 
   constructor(
-    private getSignalingUrl: () => string,
+    private getSignalConfig: () => SignalingConfig,
     private identity: StoredIdentity,
     private getDisplayName: () => string,
     private getPendingOffers: () => PendingOffer[],
@@ -30,87 +36,75 @@ export class InboxManager {
   ) {}
 
   public start() {
+    if (this.destroyed) return;
     this.connectMyInbox();
     this.syncOutbox();
   }
 
-  private connectMyInbox() {
-    if (this.destroyed || this.myWs) return;
-    const clean = this.getSignalingUrl().replace(/\/+$/, "");
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(`${clean}/room/inbox-${this.identity.pubKeyId}`);
-    } catch {
-      this.scheduleMyReconnect();
-      return;
-    }
-    this.myWs = ws;
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "inbox_hello", pubKeyId: this.identity.pubKeyId } satisfies InboxWireMsg));
-    };
-
-    ws.onmessage = async (event) => {
-      if (typeof event.data !== "string") return;
-      let msg: InboxWireMsg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (msg.type === "inbox_ping") {
-        ws.send(JSON.stringify({ type: "inbox_hello", pubKeyId: this.identity.pubKeyId } satisfies InboxWireMsg));
-        return;
-      }
-
-      if (msg.type === "share_offer" && msg.to === this.identity.pubKeyId) {
-        try {
-          const plainBytes = await unwrapCekFromPeer(this.identity.ecdhPrivateJwk, {
-            ivB64: msg.ivB64,
-            ciphertextB64: msg.ciphertextB64,
-            senderEcdhJwk: msg.senderEcdhJwk,
-          });
-          const decoded = JSON.parse(new TextDecoder().decode(plainBytes)) as {
-            payload: ShareLinkPayload;
-            fromName: string;
-          };
-          const expectedId = (
-            await sha256Hex(JSON.stringify(decoded.payload.ownerSigningJwk))
-          ).slice(0, 24);
-          if (expectedId !== decoded.payload.ownerPubKeyId) return;
-
-          await this.onOfferReceived({
-            payload: decoded.payload,
-            fromName: decoded.fromName || "Owner",
-            receivedAt: Date.now(),
-          });
-
-          ws.send(
-            JSON.stringify({
-              type: "share_ack",
-              shareId: decoded.payload.shareId,
-              from: this.identity.pubKeyId,
-              to: msg.from,
-            } satisfies InboxWireMsg)
-          );
-        } catch {}
-      }
-    };
-
-    ws.onclose = () => {
-      this.myWs = null;
-      this.scheduleMyReconnect();
-    };
+  public reconnectAll() {
+    if (this.destroyed) return;
+    this.myTransport?.reconnectNow();
+    for (const t of this.outboxTransports.values()) t.reconnectNow();
   }
 
-  private scheduleMyReconnect() {
-    if (this.destroyed || this.reconnectTimer !== null) return;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connectMyInbox();
-      this.syncOutbox();
-    }, 5000);
+  private connectMyInbox() {
+    if (this.destroyed || this.myTransport) return;
+    this.myTransport = new SignalTransport(
+      this.getSignalConfig,
+      `inbox-${this.identity.pubKeyId}`,
+      {
+        onAnyOpen: () => {
+          this.myTransport?.send({
+            type: "inbox_hello",
+            pubKeyId: this.identity.pubKeyId,
+          } satisfies InboxWireMsg);
+        },
+        onMessage: (raw) => {
+          void this.handleMyInboxMsg(raw as unknown as InboxWireMsg);
+        },
+        onStateChange: () => {},
+      }
+    );
+  }
+
+  private async handleMyInboxMsg(msg: InboxWireMsg) {
+    if (msg.type === "inbox_ping") {
+      this.myTransport?.send({
+        type: "inbox_hello",
+        pubKeyId: this.identity.pubKeyId,
+      } satisfies InboxWireMsg);
+      return;
+    }
+    if (msg.type === "share_offer" && msg.to === this.identity.pubKeyId) {
+      try {
+        const plainBytes = await unwrapCekFromPeer(this.identity.ecdhPrivateJwk, {
+          ivB64: msg.ivB64,
+          ciphertextB64: msg.ciphertextB64,
+          senderEcdhJwk: msg.senderEcdhJwk,
+        });
+        const decoded = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+          payload: ShareLinkPayload;
+          fromName: string;
+        };
+        const expectedId = (
+          await sha256Hex(JSON.stringify(decoded.payload.ownerSigningJwk))
+        ).slice(0, 24);
+        if (expectedId !== decoded.payload.ownerPubKeyId) return;
+
+        await this.onOfferReceived({
+          payload: decoded.payload,
+          fromName: decoded.fromName || "Owner",
+          receivedAt: Date.now(),
+        });
+
+        this.myTransport?.send({
+          type: "share_ack",
+          shareId: decoded.payload.shareId,
+          from: this.identity.pubKeyId,
+          to: msg.from,
+        } satisfies InboxWireMsg);
+      } catch {}
+    }
   }
 
   public syncOutbox() {
@@ -118,63 +112,46 @@ export class InboxManager {
     const offers = this.getPendingOffers();
     const neededTargets = new Set(offers.map((o) => o.targetPubKeyId));
 
-    // Close outbox sockets no longer needed
-    for (const [targetId, ws] of this.outboxSockets.entries()) {
+    for (const [targetId, t] of this.outboxTransports.entries()) {
       if (!neededTargets.has(targetId)) {
-        ws.close();
-        this.outboxSockets.delete(targetId);
+        t.destroy();
+        this.outboxTransports.delete(targetId);
       }
     }
 
-    // Open or reuse outbox sockets for pending targets
     for (const targetId of neededTargets) {
-      const existing = this.outboxSockets.get(targetId);
-      if (existing && existing.readyState === WebSocket.OPEN) {
-        void this.sendOffersForTarget(targetId, existing);
+      const existing = this.outboxTransports.get(targetId);
+      if (existing) {
+        if (existing.isAnyOpen()) void this.sendOffersForTarget(targetId, existing);
         continue;
       }
-      if (existing && existing.readyState === WebSocket.CONNECTING) continue;
 
-      const clean = this.getSignalingUrl().replace(/\/+$/, "");
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(`${clean}/room/inbox-${targetId}`);
-      } catch {
-        continue;
-      }
-      this.outboxSockets.set(targetId, ws);
-
-      ws.onopen = () => {
-        ws.send(JSON.stringify({ type: "inbox_ping", from: this.identity.pubKeyId } satisfies InboxWireMsg));
-        void this.sendOffersForTarget(targetId, ws);
-      };
-
-      ws.onmessage = async (event) => {
-        if (typeof event.data !== "string") return;
-        let msg: InboxWireMsg;
-        try {
-          msg = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-        if (msg.type === "inbox_hello" && msg.pubKeyId === targetId) {
-          await this.sendOffersForTarget(targetId, ws);
-        } else if (msg.type === "share_ack" && msg.from === targetId && msg.to === this.identity.pubKeyId) {
-          await this.onOfferAcked(msg.shareId, targetId);
-          this.syncOutbox();
-        }
-      };
-
-      ws.onclose = () => {
-        if (this.outboxSockets.get(targetId) === ws) {
-          this.outboxSockets.delete(targetId);
-        }
-      };
+      const transport = new SignalTransport(this.getSignalConfig, `inbox-${targetId}`, {
+        onAnyOpen: () => {
+          transport.send({ type: "inbox_ping", from: this.identity.pubKeyId } satisfies InboxWireMsg);
+          void this.sendOffersForTarget(targetId, transport);
+        },
+        onMessage: async (raw) => {
+          const msg = raw as unknown as InboxWireMsg;
+          if (msg.type === "inbox_hello" && msg.pubKeyId === targetId) {
+            await this.sendOffersForTarget(targetId, transport);
+          } else if (
+            msg.type === "share_ack" &&
+            msg.from === targetId &&
+            msg.to === this.identity.pubKeyId
+          ) {
+            await this.onOfferAcked(msg.shareId, targetId);
+            this.syncOutbox();
+          }
+        },
+        onStateChange: () => {},
+      });
+      this.outboxTransports.set(targetId, transport);
     }
   }
 
-  private async sendOffersForTarget(targetId: string, ws: WebSocket) {
-    if (ws.readyState !== WebSocket.OPEN) return;
+  private async sendOffersForTarget(targetId: string, transport: SignalTransport) {
+    if (!transport.isAnyOpen()) return;
     const offers = this.getPendingOffers().filter((o) => o.targetPubKeyId === targetId);
     for (const offer of offers) {
       const plainBytes = new TextEncoder().encode(
@@ -189,30 +166,22 @@ export class InboxManager {
         offer.targetEcdhJwk,
         plainBytes
       );
-      ws.send(
-        JSON.stringify({
-          type: "share_offer",
-          from: this.identity.pubKeyId,
-          to: targetId,
-          ivB64: wrapped.ivB64,
-          ciphertextB64: wrapped.ciphertextB64,
-          senderEcdhJwk: wrapped.senderEcdhJwk,
-        } satisfies InboxWireMsg)
-      );
+      transport.send({
+        type: "share_offer",
+        from: this.identity.pubKeyId,
+        to: targetId,
+        ivB64: wrapped.ivB64,
+        ciphertextB64: wrapped.ciphertextB64,
+        senderEcdhJwk: wrapped.senderEcdhJwk,
+      } satisfies InboxWireMsg);
     }
   }
 
   public destroy() {
     this.destroyed = true;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.myWs?.close();
-    this.myWs = null;
-    for (const ws of this.outboxSockets.values()) {
-      ws.close();
-    }
-    this.outboxSockets.clear();
+    this.myTransport?.destroy();
+    this.myTransport = null;
+    for (const t of this.outboxTransports.values()) t.destroy();
+    this.outboxTransports.clear();
   }
 }

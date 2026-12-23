@@ -23,6 +23,7 @@ import {
   KeyBackupFile,
   PluginSettings,
   ShareConfig,
+  SignalingConfig,
   ShareType,
   TransferItem,
   UserKeyBundle,
@@ -169,11 +170,35 @@ export default class P2PCollabPlugin extends Plugin {
     this.sessions.clear();
   }
 
+  public getSignalingConfig(): SignalingConfig {
+    return {
+      mode: this.settings.signalingMode || "auto",
+      cfUrl: this.settings.signalingUrl,
+      nostrRelays: (this.settings.nostrRelays || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+  }
+
+  public async applySignalingSettings() {
+    for (const cfg of this.settings.shares) {
+      cfg.signalingUrl = this.settings.signalingUrl;
+    }
+    await this.saveSettings();
+    this.inbox?.reconnectAll();
+    for (const s of this.sessions.values()) {
+      s.reconnect();
+    }
+    this.refreshSidebars();
+    new Notice("Updated signaling network & reconnecting...");
+  }
+
   private startInbox() {
     this.inbox?.destroy();
     if (!this.settings.identity) return;
     this.inbox = new InboxManager(
-      () => this.settings.signalingUrl,
+      () => this.getSignalingConfig(),
       this.settings.identity,
       () => this.settings.displayName || "Peer",
       () => this.settings.pendingOffers,
@@ -537,7 +562,8 @@ export default class P2PCollabPlugin extends Plugin {
         this.scheduleSidebarRefresh();
       },
       (vaultPath) => this.isLiveMarkdownEditorOpen(vaultPath),
-      (vaultPath, text) => this.refreshReadingViewsForPath(vaultPath, text)
+      (vaultPath, text) => this.refreshReadingViewsForPath(vaultPath, text),
+      () => this.getSignalingConfig()
     );
     this.sessions.set(cfg.shareId, session);
     await session.start();

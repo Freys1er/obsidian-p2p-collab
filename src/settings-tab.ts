@@ -149,14 +149,51 @@ export class P2PSettingsTab extends PluginSettingTab {
       }
     }
 
+    containerEl.createEl("h3", { text: "Signaling Network" });
+
+    new Setting(containerEl)
+      .setName("Signaling Mode")
+      .setDesc("Peers connect on any shared network. Auto uses both Cloudflare and free public Nostr relays as backup.")
+      .addDropdown((d) =>
+        d
+          .addOption("auto", "Auto (Cloudflare + Nostr Fallback)")
+          .addOption("cloudflare", "Cloudflare / Custom Server Only")
+          .addOption("nostr", "Nostr Public Relays Only")
+          .setValue(this.plugin.settings.signalingMode || "auto")
+          .onChange(async (v) => {
+            this.plugin.settings.signalingMode = v as "auto" | "cloudflare" | "nostr";
+            await this.plugin.saveSettings();
+            await this.plugin.applySignalingSettings();
+          })
+      );
+
     new Setting(containerEl)
       .setName("Signaling Server URL")
-      .setDesc("WebSocket URL of your Cloudflare Durable Object signaling relay.")
+      .setDesc("Cloudflare Durable Object or custom /room/<id> WebSocket relay.")
       .addText((t) =>
         t.setValue(this.plugin.settings.signalingUrl).onChange(async (v) => {
           this.plugin.settings.signalingUrl = v.trim();
           await this.plugin.saveSettings();
         })
       );
+
+    new Setting(containerEl)
+      .setName("Nostr Relays (comma-separated)")
+      .setDesc("Used in Auto and Nostr Only modes for zero-account fallback discovery.")
+      .addText((t) =>
+        t.setValue(this.plugin.settings.nostrRelays || "").onChange(async (v) => {
+          this.plugin.settings.nostrRelays = v.trim();
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl).addButton((b) =>
+      b
+        .setButtonText("Apply & Reconnect All Shares")
+        .setCta()
+        .onClick(async () => {
+          await this.plugin.applySignalingSettings();
+        })
+    );
   }
 }

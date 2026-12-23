@@ -27,6 +27,7 @@ import type {
   LedgerOp,
   PathPerm,
   ShareConfig,
+  SignalingConfig,
   StoredIdentity,
   TransferItem,
   UserKeyBundle,
@@ -144,7 +145,8 @@ export class ShareSession {
     private onUiUpdate: () => void,
     private onTransferUpdate: (item: TransferItem) => void,
     private onActiveEditorCheck: (vaultPath: string) => boolean,
-    private onRemoteTextUpdated?: (vaultPath: string, text: string) => void
+    private onRemoteTextUpdated?: (vaultPath: string, text: string) => void,
+    private getSignalConfig?: () => SignalingConfig
   ) {
     this.ledger = new PermissionLedger(config.ownerPubKeyId, config.ownerSigningJwk);
     this.ledgerPersist = new IndexeddbPersistence(`p2p-ledger-${config.shareId}`, this.ledgerDoc);
@@ -159,8 +161,7 @@ export class ShareSession {
   }
 
     public getSignalStatusLabel(): string {
-    const st = this.room?.getSignalState() ?? "closed";
-    return st === "open" ? "WS ok" : st === "connecting" ? "WS connecting" : "WS offline";
+    return this.room?.getSignalStatusLabel() ?? "WS offline";
   }
 
   public getPeerCount(): number {
@@ -303,7 +304,7 @@ export class ShareSession {
   private connectRoom() {
     if (this.room || this.destroyed) return;
     this.room = new WebRTCRoom(
-      this.config.signalingUrl,
+      () => this.getSignalConfig ? this.getSignalConfig() : { mode: "cloudflare", cfUrl: this.config.signalingUrl, nostrRelays: [] },
       this.config.shareId,
       this.identity,
       {

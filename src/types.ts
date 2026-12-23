@@ -1,3 +1,11 @@
+export type SignalingMode = "auto" | "cloudflare" | "nostr";
+
+export interface SignalingConfig {
+  mode: SignalingMode;
+  cfUrl: string;
+  nostrRelays: string[];
+}
+
 export type ShareType = "folder" | "note";
 export type PathPerm = "none" | "read" | "write";
 export type ExplicitPathRule = "inherit" | PathPerm;
@@ -159,7 +167,9 @@ export interface TransferItem {
 }
 
 export interface PluginSettings {
+  signalingMode: SignalingMode;
   signalingUrl: string;
+  nostrRelays: string;
   displayName: string;
   identity: StoredIdentity | null;
   contacts: ContactEntry[];
@@ -169,7 +179,9 @@ export interface PluginSettings {
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
+  signalingMode: "auto",
   signalingUrl: "wss://obsidian-p2p-signaling.freyster-dev.workers.dev",
+  nostrRelays: "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net",
   displayName: "Peer",
   identity: null,
   contacts: [],
