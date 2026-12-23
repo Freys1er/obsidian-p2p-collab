@@ -169,30 +169,15 @@ export class PermissionLedger {
     return bestPerm;
   }
 
-  /** Effective permission on relPath, intersected along the manager chain up to Owner */
+  /** Effective permission on relPath: member's own rule (active chain to Owner required).
+   *  Manager hierarchy is for delegation/management, not capping permissions granted by a higher ancestor (e.g. Owner). */
   public getEffectivePathPermission(pubKeyId: string, relPath: string): PathPerm {
     if (!this.isActiveMember(pubKeyId)) return "none";
     if (pubKeyId === this.ownerPubKeyId) return "write";
 
-    const visited = new Set<string>();
-    let cur = this.members.get(pubKeyId);
-    let perm: PathPerm = "write";
-
-    while (cur) {
-      if (visited.has(cur.pubKeyId) || cur.revoked) return "none";
-      visited.add(cur.pubKeyId);
-
-      if (cur.pubKeyId === this.ownerPubKeyId && cur.parentPubKeyId === null) {
-        return perm;
-      }
-      const ownPerm = this.getOwnRulePerm(cur, relPath);
-      perm = minPerm(perm, ownPerm);
-      if (perm === "none") return "none";
-
-      if (!cur.parentPubKeyId) return "none";
-      cur = this.members.get(cur.parentPubKeyId);
-    }
-    return "none";
+    const member = this.members.get(pubKeyId);
+    if (!member) return "none";
+    return this.getOwnRulePerm(member, relPath);
   }
 
   public hasAnyWritePermission(pubKeyId: string): boolean {
