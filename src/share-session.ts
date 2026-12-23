@@ -918,6 +918,29 @@ export class ShareSession {
     };
   }
 
+  private applyMinimalDiffToYText(ytext: Y.Text, newText: string) {
+    const currentText = ytext.toString();
+    if (currentText === newText) return;
+
+    let start = 0;
+    while (start < currentText.length && start < newText.length && currentText[start] === newText[start]) {
+      start++;
+    }
+
+    let endCur = currentText.length - 1;
+    let endNew = newText.length - 1;
+    while (endCur >= start && endNew >= start && currentText[endCur] === newText[endNew]) {
+      endCur--;
+      endNew--;
+    }
+
+    const deleteLen = endCur - start + 1;
+    const insertText = newText.slice(start, endNew + 1);
+
+    if (deleteLen > 0) ytext.delete(start, deleteLen);
+    if (insertText.length > 0) ytext.insert(start, insertText);
+  }
+
   private async scanLocalDiskOnStartup() {
     const root = normalizePath(this.config.localPath);
     if (!root) return;
@@ -956,8 +979,7 @@ export class ShareSession {
           const ytext = entry.doc.getText("content");
           if (ytext.toString() !== content) {
             entry.doc.transact(() => {
-              ytext.delete(0, ytext.length);
-              ytext.insert(0, content);
+              this.applyMinimalDiffToYText(ytext, content);
             }, "disk");
             this.filesMap.set(relPath, {
               ...existingMeta,
@@ -1126,6 +1148,10 @@ export class ShareSession {
     if (relPath === null) return;
 
     if (isCrdtExtension(file.extension)) {
+      if (this.onActiveEditorCheck(file.path)) {
+        const meta = this.filesMap.get(relPath);
+        if (meta && !meta.deleted) return;
+      }
       const content = await this.app.vault.read(file);
       const byteLen = new TextEncoder().encode(content).length;
       let meta = this.filesMap.get(relPath);
@@ -1146,8 +1172,7 @@ export class ShareSession {
       const ytext = entry.doc.getText("content");
       if (ytext.toString() !== content) {
         entry.doc.transact(() => {
-          ytext.delete(0, ytext.length);
-          ytext.insert(0, content);
+          this.applyMinimalDiffToYText(ytext, content);
         }, "disk");
       }
     } else {

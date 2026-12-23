@@ -383,7 +383,13 @@ export default class P2PCollabPlugin extends Plugin {
         this.transfers.set(item.id, item);
         this.scheduleSidebarRefresh();
       },
-      (vaultPath) => this.boundPaths.has(vaultPath)
+      (vaultPath) =>
+        this.app.workspace.getLeavesOfType("markdown").some((leaf) => {
+          const view = leaf.view;
+          if (!(view instanceof MarkdownView) || view.file?.path !== vaultPath) return false;
+          const cm = (view.editor as unknown as { cm?: EditorView })?.cm;
+          return !!cm && this.boundViews.has(cm);
+        })
     );
     this.sessions.set(cfg.shareId, session);
     await session.start();
