@@ -1,4 +1,4 @@
-import { ItemView, Notice, TFile, WorkspaceLeaf } from "obsidian";
+import { ItemView, Modal, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import type P2PCollabPlugin from "./main";
 import { ContactsModal, CreateShareModal, ManageShareModal } from "./modals";
 import type { IncomingShare, TransferItem } from "./types";
@@ -60,8 +60,12 @@ export class SharesSidebarView extends ItemView {
     copyKeyBtn.onclick = async () => {
       const keyStr = this.plugin.getMyPublicKeyString();
       if (!keyStr) return;
-      await navigator.clipboard?.writeText(keyStr).catch(() => {});
-      new Notice("Copied your public key.");
+      try {
+        await navigator.clipboard.writeText(keyStr);
+        new Notice("Copied your public key.");
+      } catch {
+        this.showCopyFallback("Your Public Key", keyStr);
+      }
     };
 
     const contactsBtn = idActions.createEl("button", {
@@ -95,6 +99,25 @@ export class SharesSidebarView extends ItemView {
     this.renderSection(container, "Owned", owned, true);
     this.renderSection(container, "Joined", joined, false);
     this.renderTransfers(container, this.plugin.getTransfers());
+  }
+
+  private showCopyFallback(title: string, value: string) {
+    const modal = new Modal(this.app);
+    modal.onOpen = () => {
+      const { contentEl } = modal;
+      contentEl.empty();
+      contentEl.createEl("h3", { text: title });
+      contentEl.createEl("p", { text: "Clipboard access failed. Select and copy the text below manually:" });
+      const ta = contentEl.createEl("textarea");
+      ta.value = value;
+      ta.readOnly = true;
+      ta.style.width = "100%";
+      ta.style.minHeight = "140px";
+      ta.style.marginTop = "8px";
+      ta.focus();
+      ta.select();
+    };
+    modal.open();
   }
 
   private renderIncoming(container: HTMLElement, incoming: IncomingShare[]) {

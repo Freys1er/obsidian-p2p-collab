@@ -1,10 +1,29 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import type P2PCollabPlugin from "./main";
 import { ContactsModal } from "./modals";
 
 export class P2PSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: P2PCollabPlugin) {
     super(app, plugin);
+  }
+
+  private showCopyFallback(title: string, value: string) {
+    const modal = new Modal(this.app);
+    modal.onOpen = () => {
+      const { contentEl } = modal;
+      contentEl.empty();
+      contentEl.createEl("h3", { text: title });
+      contentEl.createEl("p", { text: "Clipboard access failed. Select and copy the text below manually:" });
+      const ta = contentEl.createEl("textarea");
+      ta.value = value;
+      ta.readOnly = true;
+      ta.style.width = "100%";
+      ta.style.minHeight = "140px";
+      ta.style.marginTop = "8px";
+      ta.focus();
+      ta.select();
+    };
+    modal.open();
   }
 
   display(): void {
@@ -28,8 +47,12 @@ export class P2PSettingsTab extends PluginSettingTab {
         b.setButtonText("Copy My Key").onClick(async () => {
           const key = this.plugin.getMyPublicKeyString();
           if (!key) return;
-          await navigator.clipboard?.writeText(key).catch(() => {});
-          new Notice("Copied p2p-key:... to clipboard!");
+          try {
+            await navigator.clipboard.writeText(key);
+            new Notice("Copied p2p-key:... to clipboard!");
+          } catch {
+            this.showCopyFallback("Your Public Key", key);
+          }
         })
       );
 
