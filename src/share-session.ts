@@ -293,10 +293,13 @@ export class ShareSession {
             pubKeyId: this.identity.pubKeyId,
             name: this.getDisplayName(),
           });
-          this.room?.sendTo(remotePeerId, {
-            kind: "ledger_ops",
-            ops: this.ledger.getOps(),
-          });
+          const allOps = this.ledger.getOps();
+          for (let i = 0; i < allOps.length; i += 10) {
+            this.room?.sendTo(remotePeerId, {
+              kind: "ledger_ops",
+              ops: allOps.slice(i, i + 10),
+            });
+          }
           this.requestAllDocSyncs(remotePeerId);
           this.broadcastAllAwareness(remotePeerId);
           void this.reconcileManifestToDisk(remotePeerId);
@@ -349,9 +352,9 @@ export class ShareSession {
   }
 
   private async appendLedgerOp(op: LedgerOp) {
-    const merged = await this.ledger.mergeOps([op]);
-    if (merged) {
-      this.ledgerArray.push([JSON.stringify(op)]);
+    const accepted = await this.ledger.mergeOps([op]);
+    if (accepted.length > 0) {
+      this.ledgerArray.push(accepted.map((o) => JSON.stringify(o)));
     }
   }
 
@@ -731,10 +734,13 @@ export class ShareSession {
     if (msg.kind === "peer_intro") return;
 
     if (msg.kind === "ledger_ops") {
-      const changed = await this.ledger.mergeOps(msg.ops);
-      if (changed) {
-        for (const op of msg.ops) {
-          this.ledgerArray.push([JSON.stringify(op)]);
+      const accepted = await this.ledger.mergeOps(msg.ops);
+      if (accepted.length > 0) {
+        this.ledgerArray.push(accepted.map((o) => JSON.stringify(o)));
+        for (const pid of this.room?.getOpenPeerIds() ?? []) {
+          if (pid !== remotePeerId) {
+            this.room?.sendTo(pid, { kind: "ledger_ops", ops: accepted });
+          }
         }
         const unlocked = await this.unwrapMyScopeKeys();
         if (unlocked) {

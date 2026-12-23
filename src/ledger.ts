@@ -50,6 +50,7 @@ export async function signLedgerOp<T extends Omit<LedgerOp, "sig">>(
 export class PermissionLedger {
   private ops: LedgerOp[] = [];
   private seenOpIds = new Set<string>();
+  private deferredOps: LedgerOp[] = [];
   private members = new Map<string, MemberState>();
   /** targetPubKeyId -> scopePath -> { epoch, wrappedKey } */
   private wrappedKeys = new Map<string, Map<string, { epoch: number; wrappedKey: WrappedCek }>>();
@@ -248,19 +249,22 @@ export class PermissionLedger {
     return this.wrappedKeys.get(pubKeyId) ?? new Map();
   }
 
-  public async mergeOps(incoming: LedgerOp[]): Promise<boolean> {
-    let changed = false;
-    const pending = incoming
-      .filter((op) => op.opId && !this.seenOpIds.has(op.opId))
-      .sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+  public async mergeOps(incoming: LedgerOp[]): Promise<LedgerOp[]> {
+    const accepted: LedgerOp[] = [];
+    for (const op of incoming) {
+      if (op.opId && !this.seenOpIds.has(op.opId) && !this.deferredOps.some((d) => d.opId === op.opId)) {
+        this.deferredOps.push(op);
+      }
+    }
+    this.deferredOps.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
 
     let progressed = true;
-    while (progressed && pending.length > 0) {
+    while (progressed && this.deferredOps.length > 0) {
       progressed = false;
-      for (let i = 0; i < pending.length; i++) {
-        const op = pending[i];
+      for (let i = 0; i < this.deferredOps.length; i++) {
+        const op = this.deferredOps[i];
         if (this.seenOpIds.has(op.opId)) {
-          pending.splice(i, 1);
+          this.deferredOps.splice(i, 1);
           i--;
           continue;
         }
@@ -268,18 +272,18 @@ export class PermissionLedger {
           this.seenOpIds.add(op.opId);
           this.ops.push(op);
           this.applyOp(op);
-          pending.splice(i, 1);
+          this.deferredOps.splice(i, 1);
           i--;
           progressed = true;
-          changed = true;
+          accepted.push(op);
         }
       }
     }
 
-    if (changed) {
+    if (accepted.length > 0) {
       this.ops.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
     }
-    return changed;
+    return accepted;
   }
 
   private async verifyOp(op: LedgerOp): Promise<boolean> {
@@ -318,17 +322,11 @@ export class PermissionLedger {
     }
 
     if (op.op === "wrap_scope_key") {
-      if (!this.members.has(op.targetPubKeyId)) return false;
-      if (
-        op.actorPubKeyId !== this.ownerPubKeyId &&
-        op.targetPubKeyId !== this.ownerPubKeyId &&
-        !this.isDescendant(op.actorPubKeyId, op.targetPubKeyId)
-      ) {
-        return false;
-      }
+      if (!this.isActiveMember(op.targetPubKeyId)) return false;
       if (op.scopePath !== MANIFEST_SCOPE) {
         const actorPerm = this.getEffectivePathPermission(op.actorPubKeyId, op.scopePath);
-        if (actorPerm === "none") return false;
+        const targetPerm = this.getEffectivePathPermission(op.targetPubKeyId, op.scopePath);
+        if (actorPerm === "none" || targetPerm === "none") return false;
       }
       return true;
     }
