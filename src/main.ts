@@ -653,7 +653,7 @@ export default class P2PCollabPlugin extends Plugin {
             const ext: Extension = [
               guardFilter,
               yCollab(binding.ytext, binding.awareness, { undoManager }),
-              liveMouseExtension(binding.awareness),
+              liveMouseExtension(binding.mouseChannel),
             ];
             this.boundViews.set(cm, { key, filePath: boundFilePath, canWrite: true });
             this.dispatchCollab(cm, ext);

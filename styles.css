@@ -14,7 +14,8 @@
   position: absolute;
   top: 0;
   left: 0;
-  transition: transform 45ms linear;
+  will-change: transform;
+  transition: transform 65ms linear;
   display: flex;
   align-items: flex-start;
   gap: 2px;

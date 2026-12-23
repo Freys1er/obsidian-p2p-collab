@@ -70,6 +70,14 @@ export type RoomWireMessage =
       scopePath: string;
       ivB64: string;
       ciphertextB64: string;
+    }
+  | {
+      kind: "mouse";
+      docId: string;
+      scopePath: string;
+      ivB64: string;
+      ciphertextB64: string;
+      fromPubKeyId: string;
     };
 
 export class WebRTCRoom {

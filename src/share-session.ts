@@ -21,6 +21,7 @@ import {
   normalizeScopePath,
   signLedgerOp,
 } from "./ledger";
+import type { MouseChannel, MouseState, RemoteMousePayload } from "./mouse-cursor";
 import type {
   ExplicitPathRule,
   LedgerOp,
@@ -116,6 +117,7 @@ export class ShareSession {
   private pendingSyncReq = new Set<string>();
   private pendingBlobReq = new Set<string>();
   private lastSyncedBlobSha = new Map<string, string>();
+  private mouseListeners = new Map<string, Set<(p: RemoteMousePayload) => void>>();
 
   private room: WebRTCRoom | null = null;
   private scopeKeys = new Map<string, { epoch: number; keyRaw: Uint8Array }>();
@@ -794,6 +796,21 @@ export class ShareSession {
       return;
     }
 
+    if (msg.kind === "mouse") {
+      const keyRaw = this.getKeyForScope(msg.scopePath);
+      if (!keyRaw) return;
+      try {
+        const pt = await decryptBytes(keyRaw, msg.ivB64, msg.ciphertextB64);
+        const parsed = JSON.parse(new TextDecoder().decode(pt)) as Omit<RemoteMousePayload, "senderId">;
+        const listeners = this.mouseListeners.get(msg.docId);
+        if (listeners) {
+          const full: RemoteMousePayload = { ...parsed, senderId: msg.fromPubKeyId };
+          for (const cb of listeners) cb(full);
+        }
+      } catch {}
+      return;
+    }
+
     if (msg.kind === "awareness") {
       const entry = this.noteDocs.get(msg.docId);
       const keyRaw = this.getKeyForScope(msg.scopePath);
@@ -1191,9 +1208,46 @@ export class ShareSession {
     return entry;
   }
 
+  public createMouseChannel(docId: string, relPath: string): MouseChannel {
+    return {
+      send: (mouse: MouseState | null) => {
+        if (!this.room || this.room.getOpenPeerCount() === 0) return;
+        const keyInfo = this.getKeyAndScopeForRelPath(relPath);
+        if (!keyInfo) return;
+        const payload = JSON.stringify({
+          name: this.getDisplayName() || "Peer",
+          color: this.myColor,
+          mouse,
+        });
+        void encryptBytes(keyInfo.keyRaw, new TextEncoder().encode(payload)).then((enc) => {
+          this.room?.broadcast({
+            kind: "mouse",
+            docId,
+            scopePath: keyInfo.scopePath,
+            ivB64: enc.ivB64,
+            ciphertextB64: enc.ciphertextB64,
+            fromPubKeyId: this.identity.pubKeyId,
+          });
+        });
+      },
+      subscribe: (cb: (p: RemoteMousePayload) => void) => {
+        let set = this.mouseListeners.get(docId);
+        if (!set) {
+          set = new Set();
+          this.mouseListeners.set(docId, set);
+        }
+        set.add(cb);
+        return () => {
+          set?.delete(cb);
+        };
+      },
+    };
+  }
+
   public async getBindingForVaultPath(vaultPath: string): Promise<{
     ytext: Y.Text;
     awareness: awarenessProtocol.Awareness;
+    mouseChannel: MouseChannel;
     canWrite: boolean;
     permLabel: string;
   } | null> {
@@ -1210,6 +1264,7 @@ export class ShareSession {
     return {
       ytext: entry.doc.getText("content"),
       awareness: entry.awareness,
+      mouseChannel: this.createMouseChannel(meta.docId, relPath),
       canWrite: perm === "write",
       permLabel: perm === "write" ? "Write" : "Read-Only",
     };

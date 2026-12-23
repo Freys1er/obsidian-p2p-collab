@@ -1,9 +1,20 @@
 import { ViewPlugin, ViewUpdate, EditorView } from "@codemirror/view";
-import type { Awareness } from "y-protocols/awareness";
 
-type MouseState =
+export type MouseState =
   | { mode: "pos"; pos: number; dx: number; dy: number }
   | { mode: "rel"; rx: number; ry: number };
+
+export interface RemoteMousePayload {
+  senderId: string;
+  name: string;
+  color: string;
+  mouse: MouseState | null;
+}
+
+export interface MouseChannel {
+  send: (mouse: MouseState | null) => void;
+  subscribe: (cb: (payload: RemoteMousePayload) => void) => () => void;
+}
 
 function createCursorElement(): HTMLElement {
   const el = document.createElement("div");
@@ -30,67 +41,120 @@ function createCursorElement(): HTMLElement {
   return el;
 }
 
-export function liveMouseExtension(awareness: Awareness) {
+export function liveMouseExtension(channel: MouseChannel) {
   return ViewPlugin.fromClass(
     class {
       private overlay: HTMLElement;
-      private cursors = new Map<number, HTMLElement>();
+      private cursors = new Map<
+        string,
+        { el: HTMLElement; label: HTMLElement; data: RemoteMousePayload; seenAt: number }
+      >();
       private lastSent = 0;
+      private lastX = -999;
+      private lastY = -999;
+      private rafId: number | null = null;
+      private sweepTimer: number;
+      private unsubscribe: () => void;
 
       constructor(private view: EditorView) {
         this.overlay = document.createElement("div");
         this.overlay.className = "p2p-mouse-overlay";
         this.view.dom.appendChild(this.overlay);
 
-        this.view.dom.addEventListener("mousemove", this.onMouseMove);
-        this.view.dom.addEventListener("mouseleave", this.onMouseLeave);
-        this.view.scrollDOM.addEventListener("scroll", this.renderCursors, { passive: true });
-        awareness.on("change", this.renderCursors);
-        this.renderCursors();
+        this.view.dom.addEventListener("mousemove", this.onMouseMove, { passive: true });
+        this.view.dom.addEventListener("mouseleave", this.onMouseLeave, { passive: true });
+        this.view.scrollDOM.addEventListener("scroll", this.scheduleRender, { passive: true });
+
+        this.unsubscribe = channel.subscribe(this.onRemoteMouse);
+        this.sweepTimer = window.setInterval(this.sweepStale, 2000);
       }
 
       private onMouseMove = (e: MouseEvent) => {
         const now = performance.now();
-        if (now - this.lastSent < 33) return;
+        if (now - this.lastSent < 50) return;
+        if (Math.hypot(e.clientX - this.lastX, e.clientY - this.lastY) < 3) return;
         this.lastSent = now;
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
 
         const pos = this.view.posAtCoords({ x: e.clientX, y: e.clientY }, false);
         if (pos !== null) {
           const anchor = this.view.coordsAtPos(pos);
           if (anchor) {
-            awareness.setLocalStateField("mouse", {
+            channel.send({
               mode: "pos",
               pos,
               dx: Math.round(e.clientX - anchor.left),
               dy: Math.round(e.clientY - anchor.top),
-            } satisfies MouseState);
+            });
             return;
           }
         }
 
         const contentRect = this.view.contentDOM.getBoundingClientRect();
         if (contentRect.width > 0 && contentRect.height > 0) {
-          awareness.setLocalStateField("mouse", {
+          channel.send({
             mode: "rel",
             rx: (e.clientX - contentRect.left) / contentRect.width,
             ry: (e.clientY - contentRect.top) / Math.max(1, contentRect.height),
-          } satisfies MouseState);
+          });
         }
       };
 
       private onMouseLeave = () => {
-        awareness.setLocalStateField("mouse", null);
+        this.lastX = -999;
+        this.lastY = -999;
+        channel.send(null);
       };
 
-      private renderCursors = () => {
-        const states = awareness.getStates();
-        const activeIds = new Set<number>();
+      private onRemoteMouse = (payload: RemoteMousePayload) => {
+        if (!payload.mouse) {
+          const existing = this.cursors.get(payload.senderId);
+          if (existing) {
+            existing.el.remove();
+            this.cursors.delete(payload.senderId);
+          }
+          return;
+        }
+        let entry = this.cursors.get(payload.senderId);
+        if (!entry) {
+          const el = createCursorElement();
+          const label = el.querySelector(".p2p-mouse-label") as HTMLElement;
+          this.overlay.appendChild(el);
+          entry = { el, label, data: payload, seenAt: Date.now() };
+          this.cursors.set(payload.senderId, entry);
+        } else {
+          entry.data = payload;
+          entry.seenAt = Date.now();
+        }
+        this.scheduleRender();
+      };
+
+      private sweepStale = () => {
+        const cutoff = Date.now() - 5000;
+        for (const [id, entry] of this.cursors.entries()) {
+          if (entry.seenAt < cutoff) {
+            entry.el.remove();
+            this.cursors.delete(id);
+          }
+        }
+      };
+
+      private scheduleRender = () => {
+        if (this.rafId !== null || this.cursors.size === 0) return;
+        this.rafId = window.requestAnimationFrame(() => {
+          this.rafId = null;
+          this.renderCursors();
+        });
+      };
+
+      private renderCursors() {
         const overlayRect = this.overlay.getBoundingClientRect();
         const contentRect = this.view.contentDOM.getBoundingClientRect();
 
-        states.forEach((state, clientId) => {
-          if (clientId === awareness.clientID || !state.mouse || !state.user) return;
-          const m = state.mouse as MouseState;
+        for (const entry of this.cursors.values()) {
+          const m = entry.data.mouse;
+          if (!m) continue;
 
           let x: number | null = null;
           let y: number | null = null;
@@ -107,41 +171,29 @@ export function liveMouseExtension(awareness: Awareness) {
             y = contentRect.top - overlayRect.top + m.ry * Math.max(1, contentRect.height);
           }
 
-          if (x === null || y === null) return;
+          if (x === null || y === null) continue;
 
-          activeIds.add(clientId);
-          let el = this.cursors.get(clientId);
-          if (!el) {
-            el = createCursorElement();
-            this.overlay.appendChild(el);
-            this.cursors.set(clientId, el);
-          }
-
-          const color = state.user.color || "#30bced";
-          el.style.color = color;
-          const label = el.querySelector(".p2p-mouse-label") as HTMLElement;
-          label.textContent = state.user.name || "Peer";
-          label.style.backgroundColor = color;
-          el.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
-        });
-
-        for (const [id, el] of this.cursors.entries()) {
-          if (!activeIds.has(id)) {
-            el.remove();
-            this.cursors.delete(id);
-          }
+          const color = entry.data.color || "#30bced";
+          entry.el.style.color = color;
+          entry.label.textContent = entry.data.name || "Peer";
+          entry.label.style.backgroundColor = color;
+          entry.el.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
         }
-      };
+      }
 
-      update(_update: ViewUpdate) {
-        this.renderCursors();
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.geometryChanged) {
+          this.scheduleRender();
+        }
       }
 
       destroy() {
-        awareness.off("change", this.renderCursors);
+        this.unsubscribe();
+        clearInterval(this.sweepTimer);
+        if (this.rafId !== null) cancelAnimationFrame(this.rafId);
         this.view.dom.removeEventListener("mousemove", this.onMouseMove);
         this.view.dom.removeEventListener("mouseleave", this.onMouseLeave);
-        this.view.scrollDOM.removeEventListener("scroll", this.renderCursors);
+        this.view.scrollDOM.removeEventListener("scroll", this.scheduleRender);
         this.overlay.remove();
       }
     }
