@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Plugin, TFile, normalizePath } from "obsidian";
+import { MarkdownView, Notice, Platform, Plugin, TFile, normalizePath } from "obsidian";
 import { Compartment, EditorState, Extension, StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
@@ -136,6 +136,13 @@ export default class P2PCollabPlugin extends Plugin {
       this.inbox?.start();
       for (const cfg of this.settings.shares) {
         void this.startSession(cfg);
+      }
+      const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_P2P_SHARES);
+      if (existing.length === 0 && Platform.isMobile) {
+        const leaf = this.app.workspace.getLeftLeaf(false);
+        if (leaf) {
+          void leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: false });
+        }
       }
       void this.rebindAllEditors();
     });
@@ -469,11 +476,18 @@ export default class P2PCollabPlugin extends Plugin {
       this.app.workspace.revealLeaf(existing[0]);
       return;
     }
-    const leaf = this.app.workspace.getRightLeaf(false);
+    const leaf = Platform.isMobile
+      ? this.app.workspace.getLeftLeaf(false)
+      : this.app.workspace.getRightLeaf(false);
     if (leaf) {
       await leaf.setViewState({ type: VIEW_TYPE_P2P_SHARES, active: true });
       this.app.workspace.revealLeaf(leaf);
     }
+  }
+
+  public openSidebarFromSettings() {
+    (this.app as unknown as { setting?: { close?: () => void } }).setting?.close?.();
+    void this.activateSidebar();
   }
 
   private scheduleSidebarRefresh() {
