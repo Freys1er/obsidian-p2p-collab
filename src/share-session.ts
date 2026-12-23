@@ -147,6 +147,10 @@ export class ShareSession {
     this.filesMap = this.metaDoc.getMap<FileMeta>("files");
   }
 
+  public reconnect() {
+    this.room?.forceReconnect();
+  }
+
   public getPeerCount(): number {
     return this.peerCount;
   }

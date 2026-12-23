@@ -1,7 +1,7 @@
 import type { LedgerOp, StoredIdentity } from "./types";
 
 type SignalPayload =
-  | { type: "hello"; from: string }
+  | { type: "hello"; from: string; nonce?: string }
   | { type: "offer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: "answer"; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: "ice"; from: string; to: string; candidate: RTCIceCandidateInit };
@@ -12,6 +12,8 @@ export type RoomWireMessage =
       pubKeyId: string;
       name: string;
     }
+  | { kind: "ping" }
+  | { kind: "pong" }
   | { kind: "ledger_ops"; ops: LedgerOp[] }
   | {
       kind: "doc_sync_req";
@@ -82,10 +84,12 @@ export type RoomWireMessage =
 
 export class WebRTCRoom {
   public readonly peerId = crypto.randomUUID();
+  private sessionNonce = crypto.randomUUID().slice(0, 8);
+  private heartbeatTimer: number | null = null;
   private ws: WebSocket | null = null;
   private peers = new Map<
     string,
-    { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string }
+    { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string; nonce?: string; lastSeen: number }
   >();
   private destroyed = false;
   private reconnectTimer: number | null = null;
@@ -101,6 +105,9 @@ export class WebRTCRoom {
     }
   ) {
     this.connectSignaling();
+    this.heartbeatTimer = window.setInterval(() => this.runHeartbeat(), 5000);
+    document.addEventListener("visibilitychange", this.onWake);
+    window.addEventListener("online", this.onWake);
   }
 
   private connectSignaling() {
@@ -114,7 +121,7 @@ export class WebRTCRoom {
     }
 
     this.ws.onopen = () => {
-      this.sendSignal({ type: "hello", from: this.peerId });
+      this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
     };
 
     this.ws.onmessage = async (event) => {
@@ -129,9 +136,20 @@ export class WebRTCRoom {
       if ("to" in msg && msg.to !== this.peerId) return;
 
       if (msg.type === "hello") {
-        this.sendSignal({ type: "hello", from: this.peerId });
+        const existing = this.peers.get(msg.from);
+        if (existing) {
+          const nonceChanged = msg.nonce && existing.nonce && existing.nonce !== msg.nonce;
+          const notOpen = existing.dc?.readyState !== "open";
+          if (nonceChanged || notOpen) {
+            this.removePeer(msg.from);
+          }
+        }
+        this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
         if (this.peerId > msg.from && !this.peers.has(msg.from)) {
-          await this.createPeer(msg.from, true);
+          const created = await this.createPeer(msg.from, true);
+          if (msg.nonce) created.nonce = msg.nonce;
+        } else if (existing && msg.nonce) {
+          existing.nonce = msg.nonce;
         }
       } else if (msg.type === "offer") {
         const peer = await this.createPeer(msg.from, false);
@@ -178,8 +196,9 @@ export class WebRTCRoom {
     const pc = new RTCPeerConnection({
       iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
     });
-    const entry: { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string } = {
+    const entry: { pc: RTCPeerConnection; dc?: RTCDataChannel; bulkDc?: RTCDataChannel; pubKeyId?: string; name?: string; nonce?: string; lastSeen: number } = {
       pc,
+      lastSeen: Date.now(),
     };
     this.peers.set(remoteId, entry);
 
@@ -211,8 +230,14 @@ export class WebRTCRoom {
       };
       dc.onmessage = (e) => {
         if (typeof e.data !== "string") return;
+        entry.lastSeen = Date.now();
         try {
           const parsed = JSON.parse(e.data) as RoomWireMessage;
+          if (parsed.kind === "ping") {
+            if (dc.readyState === "open") dc.send(JSON.stringify({ kind: "pong" }));
+            return;
+          }
+          if (parsed.kind === "pong") return;
           if (parsed.kind === "peer_intro") {
             entry.pubKeyId = parsed.pubKeyId;
             entry.name = parsed.name;
@@ -305,7 +330,54 @@ export class WebRTCRoom {
     this.callbacks.onPeersChanged(this.getOpenPeerCount());
   }
 
+  private onWake = () => {
+    if (this.destroyed) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.ws?.close();
+      this.ws = null;
+      this.connectSignaling();
+    } else {
+      this.sendSignal({ type: "hello", from: this.peerId, nonce: this.sessionNonce });
+    }
+  };
+
+  private runHeartbeat() {
+    if (this.destroyed) return;
+    const now = Date.now();
+    for (const [id, entry] of this.peers.entries()) {
+      if (entry.dc?.readyState === "open") {
+        if (now - entry.lastSeen > 14000) {
+          this.removePeer(id);
+          continue;
+        }
+        try {
+          entry.dc.send(JSON.stringify({ kind: "ping" }));
+        } catch {}
+      } else if (now - entry.lastSeen > 15000) {
+        this.removePeer(id);
+      }
+    }
+  }
+
+  public forceReconnect() {
+    if (this.destroyed) return;
+    this.sessionNonce = crypto.randomUUID().slice(0, 8);
+    for (const id of Array.from(this.peers.keys())) {
+      this.removePeer(id);
+    }
+    this.ws?.close();
+    this.ws = null;
+    this.connectSignaling();
+  }
+
   public destroy() {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    document.removeEventListener("visibilitychange", this.onWake);
+    window.removeEventListener("online", this.onWake);
     if (this.destroyed) return;
     this.destroyed = true;
     if (this.reconnectTimer !== null) {

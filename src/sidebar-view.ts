@@ -104,7 +104,7 @@ export class SharesSidebarView extends ItemView {
     if (
       active instanceof HTMLElement &&
       this.containerEl.contains(active) &&
-      (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")
+      (active.tagName === "INPUT" || active.tagName === "TEXTAREA")
     ) {
       return;
     }
@@ -169,7 +169,7 @@ export class SharesSidebarView extends ItemView {
     const idRow = header.createDiv({ cls: "p2p-header-top" });
     idRow.createSpan({ text: settings.displayName || "Peer", cls: "p2p-identity-title" });
     idRow.createSpan({
-      text: settings.identity?.pubKeyId.slice(0, 8) ?? "...",
+      text: `${settings.identity?.pubKeyId.slice(0, 8) ?? "..."} · v${this.plugin.manifest.version}`,
       cls: "p2p-key-pill",
     });
 
@@ -558,6 +558,12 @@ export class SharesSidebarView extends ItemView {
       () => this.setRoute({ page: "home" }),
       `${session.config.localPath || "unmounted"} · ${session.getPeerCount()} peer(s) live`
     );
+    const syncRow = container.createDiv({ cls: "p2p-row-actions" });
+    const syncBtn = syncRow.createEl("button", { text: "Sync / Reconnect", cls: "p2p-btn-subtle" });
+    syncBtn.onclick = () => {
+      session.reconnect();
+      new Notice("Reconnecting peers...");
+    };
 
     const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
     const isActive = session.ledger.isActiveMember(myPubKeyId);
