@@ -8,6 +8,7 @@ export class SignalTransport {
   private cfWs: WebSocket | null = null;
   private cfState: "connecting" | "open" | "closed" = "closed";
   private cfRetryTimer: number | null = null;
+  private cfFailCount = 0;
 
   private nostrSockets = new Map<string, WebSocket>();
   private nostrRetryTimers = new Map<string, number>();
@@ -124,6 +125,7 @@ export class SignalTransport {
     ws.onopen = () => {
       if (this.cfWs !== ws || this.destroyed) return;
       this.cfState = "open";
+      this.cfFailCount = 0;
       this.markOpen();
     };
 
@@ -154,7 +156,9 @@ export class SignalTransport {
     if (this.destroyed || this.cfRetryTimer !== null) return;
     const cfg = this.getConfig();
     if (cfg.mode === "nostr") return;
-    const delay = cfg.mode === "auto" ? 15000 : 5000;
+    const steps = cfg.mode === "auto" ? [20000, 60000, 120000, 300000] : [5000, 15000, 30000, 60000];
+    const delay = steps[Math.min(this.cfFailCount, steps.length - 1)];
+    this.cfFailCount++;
     this.cfRetryTimer = window.setTimeout(() => {
       this.cfRetryTimer = null;
       const cur = this.getConfig();

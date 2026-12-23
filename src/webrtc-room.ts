@@ -75,6 +75,10 @@ interface PeerEntry {
   nonce?: string;
   lastSeen: number;
   pendingIce: RTCIceCandidateInit[];
+  ctrlQueue: string[];
+  bulkQueue: string[];
+  ctrlDraining: boolean;
+  bulkDraining: boolean;
 }
 
 export class WebRTCRoom {
@@ -217,7 +221,7 @@ export class WebRTCRoom {
         { urls: "stun:stun.l.google.com:19302" },
       ],
     });
-    const entry: PeerEntry = { pc, lastSeen: Date.now(), pendingIce: [] };
+    const entry: PeerEntry = { pc, lastSeen: Date.now(), pendingIce: [], ctrlQueue: [], bulkQueue: [], ctrlDraining: false, bulkDraining: false };
     this.peers.set(remoteId, entry);
 
     pc.onicecandidate = (e) => {
@@ -320,22 +324,60 @@ export class WebRTCRoom {
     }
   }
 
+  private enqueueRaw(entry: PeerEntry, raw: string, isBulk: boolean, droppable = false) {
+    const ch = isBulk && entry.bulkDc?.readyState === "open" ? entry.bulkDc : entry.dc;
+    if (!ch || ch.readyState !== "open") return;
+    if (droppable && ch.bufferedAmount > 65536) return;
+
+    const queue = isBulk ? entry.bulkQueue : entry.ctrlQueue;
+    queue.push(raw);
+    void this.drainQueue(entry, isBulk);
+  }
+
+  private async drainQueue(entry: PeerEntry, isBulk: boolean) {
+    if (isBulk ? entry.bulkDraining : entry.ctrlDraining) return;
+    if (isBulk) entry.bulkDraining = true;
+    else entry.ctrlDraining = true;
+
+    const queue = isBulk ? entry.bulkQueue : entry.ctrlQueue;
+    try {
+      while (queue.length > 0 && !this.destroyed) {
+        const ch = isBulk && entry.bulkDc?.readyState === "open" ? entry.bulkDc : entry.dc;
+        if (!ch || ch.readyState !== "open") {
+          queue.length = 0;
+          break;
+        }
+        if (ch.bufferedAmount > 131072) {
+          await new Promise((r) => setTimeout(r, 20));
+          continue;
+        }
+        const item = queue[0];
+        try {
+          ch.send(item);
+          queue.shift();
+        } catch {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      }
+    } finally {
+      if (isBulk) entry.bulkDraining = false;
+      else entry.ctrlDraining = false;
+    }
+  }
+
   public sendTo(remotePeerId: string, msg: RoomWireMessage) {
     const entry = this.peers.get(remotePeerId);
     if (!entry) return;
     const isBulk = msg.kind === "blob_chunk" || msg.kind === "blob_req";
-    const ch = isBulk && entry.bulkDc?.readyState === "open" ? entry.bulkDc : entry.dc;
-    if (ch?.readyState === "open") {
-      ch.send(JSON.stringify(msg));
-    }
+    const droppable = msg.kind === "mouse" || msg.kind === "ping" || msg.kind === "pong";
+    this.enqueueRaw(entry, JSON.stringify(msg), isBulk, droppable);
   }
 
   public broadcast(msg: RoomWireMessage) {
     const raw = JSON.stringify(msg);
+    const droppable = msg.kind === "mouse" || msg.kind === "ping" || msg.kind === "pong";
     for (const entry of this.peers.values()) {
-      if (entry.dc?.readyState === "open") {
-        entry.dc.send(raw);
-      }
+      this.enqueueRaw(entry, raw, false, droppable);
     }
   }
 
@@ -358,6 +400,8 @@ export class WebRTCRoom {
   private removePeer(remoteId: string) {
     const entry = this.peers.get(remoteId);
     if (!entry) return;
+    entry.ctrlQueue.length = 0;
+    entry.bulkQueue.length = 0;
     entry.bulkDc?.close();
     entry.dc?.close();
     entry.pc.close();
