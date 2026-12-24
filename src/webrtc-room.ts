@@ -84,6 +84,7 @@ interface PeerEntry {
   ctrlDraining: boolean;
   bulkDraining: boolean;
   restartedIce: boolean;
+  connPath?: string;
 }
 
 const FALLBACK_STUN_SERVERS: RTCIceServer[] = [
@@ -197,7 +198,7 @@ export class WebRTCRoom {
       },
     });
 
-    this.heartbeatTimer = window.setInterval(() => this.runHeartbeat(), 5000);
+    this.heartbeatTimer = window.setInterval(() => { this.runHeartbeat(); void this.refreshConnPaths(); }, 5000);
     document.addEventListener("visibilitychange", this.onWake);
     window.addEventListener("online", this.onWake);
     const navConn = (navigator as unknown as { connection?: EventTarget }).connection;
@@ -208,8 +209,48 @@ export class WebRTCRoom {
     return this.signal.getStatusLabel();
   }
 
+  private async refreshConnPaths() {
+    let changed = false;
+    for (const entry of this.peers.values()) {
+      if (entry.dc?.readyState !== "open") continue;
+      try {
+        const stats = (await entry.pc.getStats()) as unknown as Map<string, any>;
+        let pair: any;
+        stats.forEach((r: any) => {
+          if (r.type === "transport" && r.selectedCandidatePairId) {
+            pair = stats.get(r.selectedCandidatePairId);
+          }
+        });
+        if (!pair) {
+          stats.forEach((r: any) => {
+            if (r.type === "candidate-pair" && r.state === "succeeded" && r.nominated) {
+              pair = r;
+            }
+          });
+        }
+        if (pair) {
+          const loc = stats.get(pair.localCandidateId) as any;
+          const rem = stats.get(pair.remoteCandidateId) as any;
+          const lt = loc?.candidateType || "?";
+          const rt = rem?.candidateType || "?";
+          const label =
+            lt === "relay" || rt === "relay"
+              ? `TURN(${loc?.relayProtocol || loc?.protocol || "relay"})`
+              : lt === "srflx" || rt === "srflx" || lt === "prflx" || rt === "prflx"
+              ? "STUN"
+              : "Direct";
+          if (entry.connPath !== label) {
+            entry.connPath = label;
+            changed = true;
+          }
+        }
+      } catch {}
+    }
+    if (changed) this.notifyCount();
+  }
+
   public getDiagnostics(): string {
-    const iceStates = Array.from(this.peers.values()).map((p) => p.pc.iceConnectionState);
+    const iceStates = Array.from(this.peers.values()).map((p) => p.connPath ? `${p.name || "peer"}:${p.connPath}` : p.pc.iceConnectionState);
     const iceText =
       iceStates.length > 0
         ? `ICE:${iceStates.join(",")}`
@@ -418,6 +459,7 @@ export class WebRTCRoom {
             }
           }
           this.callbacks.onPeerOpen(remoteId, dc);
+          window.setTimeout(() => void this.refreshConnPaths(), 1200);
         }
       };
 
