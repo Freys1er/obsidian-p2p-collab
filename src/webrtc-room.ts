@@ -2,10 +2,10 @@ import { SignalTransport } from "./signal-transport";
 import type { LedgerOp, SignalingConfig, StoredIdentity } from "./types";
 
 type SignalPayload =
-  | { type: "hello"; from: string; nonce?: string; reply?: boolean }
-  | { type: "offer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit }
-  | { type: "answer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit }
-  | { type: "ice"; from: string; to: string; candidate: RTCIceCandidateInit };
+  | { type: "hello"; from: string; nonce?: string; reply?: boolean; _sigId?: string }
+  | { type: "offer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit; _sigId?: string }
+  | { type: "answer"; from: string; to: string; nonce?: string; sdp: RTCSessionDescriptionInit; _sigId?: string }
+  | { type: "ice"; from: string; to: string; candidate: RTCIceCandidateInit; _sigId?: string };
 
 export type RoomWireMessage =
   | { kind: "peer_intro"; pubKeyId: string; name: string }
@@ -83,7 +83,29 @@ interface PeerEntry {
   bulkQueue: string[];
   ctrlDraining: boolean;
   bulkDraining: boolean;
+  restartedIce: boolean;
 }
+
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:openrelay.metered.ca:80" },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
 
 export class WebRTCRoom {
   public readonly peerId = crypto.randomUUID();
@@ -91,8 +113,11 @@ export class WebRTCRoom {
   private signal: SignalTransport;
   private peers = new Map<string, PeerEntry>();
   private peerRelayVia = new Map<string, string>();
+  private seenSigIds = new Set<string>();
+  private seenSigOrder: string[] = [];
   private destroyed = false;
   private heartbeatTimer: number | null = null;
+  private lastIceNote = "";
 
   constructor(
     getSignalConfig: () => SignalingConfig,
@@ -130,16 +155,44 @@ export class WebRTCRoom {
     return this.signal.getStatusLabel();
   }
 
+  public getDiagnostics(): string {
+    const iceStates = Array.from(this.peers.values()).map((p) => p.pc.iceConnectionState);
+    const iceText =
+      iceStates.length > 0
+        ? `ICE:${iceStates.join(",")}`
+        : this.lastIceNote
+        ? `ICE:${this.lastIceNote}`
+        : "ICE:idle";
+    return `${this.signal.getDiagnostics()} · ${iceText}`;
+  }
+
+  private markSeenSig(sigId?: string): boolean {
+    if (!sigId) return true;
+    if (this.seenSigIds.has(sigId)) return false;
+    this.seenSigIds.add(sigId);
+    this.seenSigOrder.push(sigId);
+    if (this.seenSigOrder.length > 800) {
+      const old = this.seenSigOrder.shift()!;
+      this.seenSigIds.delete(old);
+    }
+    return true;
+  }
+
   private sendSignal(payload: SignalPayload) {
-    this.signal.send(payload as unknown as Record<string, unknown>);
-    if ("to" in payload) {
-      const via = this.peerRelayVia.get(payload.to);
+    const stamped: SignalPayload = {
+      ...payload,
+      _sigId: payload._sigId || crypto.randomUUID().slice(0, 12),
+    };
+    this.markSeenSig(stamped._sigId);
+    this.signal.send(stamped as unknown as Record<string, unknown>);
+    if ("to" in stamped) {
+      const via = this.peerRelayVia.get(stamped.to);
       if (via && this.peers.get(via)?.dc?.readyState === "open") {
         this.sendTo(via, {
           kind: "relay_signal",
           from: this.peerId,
-          to: payload.to,
-          payload,
+          to: stamped.to,
+          payload: stamped,
         });
       }
     }
@@ -148,12 +201,13 @@ export class WebRTCRoom {
   private async handleSignal(msg: SignalPayload) {
     if (!msg || !msg.type || msg.from === this.peerId) return;
     if ("to" in msg && msg.to !== this.peerId) return;
+    if (!this.markSeenSig(msg._sigId)) return;
 
     if (msg.type === "hello") {
       let existing = this.peers.get(msg.from);
       if (existing) {
         const nonceChanged = Boolean(msg.nonce && existing.nonce && existing.nonce !== msg.nonce);
-        const deadState = ["failed", "closed", "disconnected"].includes(existing.pc.connectionState);
+        const deadState = ["failed", "closed"].includes(existing.pc.connectionState);
         if (nonceChanged || deadState) {
           this.removePeer(msg.from);
           existing = undefined;
@@ -174,15 +228,20 @@ export class WebRTCRoom {
         existing.nonce = msg.nonce;
       }
     } else if (msg.type === "offer") {
-      const existing = this.peers.get(msg.from);
-      if (
-        existing &&
-        (existing.pc.signalingState !== "stable" ||
-          (msg.nonce && existing.nonce && existing.nonce !== msg.nonce))
-      ) {
-        this.removePeer(msg.from);
+      let existing = this.peers.get(msg.from);
+      if (existing) {
+        const nonceChanged = Boolean(msg.nonce && existing.nonce && existing.nonce !== msg.nonce);
+        const deadState = ["failed", "closed"].includes(existing.pc.connectionState);
+        const glareWeYield =
+          existing.pc.signalingState === "have-local-offer" && this.peerId < msg.from;
+        if (nonceChanged || deadState || glareWeYield) {
+          this.removePeer(msg.from);
+          existing = undefined;
+        } else if (existing.pc.signalingState !== "stable") {
+          return;
+        }
       }
-      const peer = await this.createPeer(msg.from, false);
+      const peer = existing || (await this.createPeer(msg.from, false));
       if (msg.nonce) peer.nonce = msg.nonce;
       try {
         await peer.pc.setRemoteDescription(msg.sdp);
@@ -196,7 +255,8 @@ export class WebRTCRoom {
           nonce: this.sessionNonce,
           sdp: answer,
         });
-      } catch {
+      } catch (err) {
+        this.lastIceNote = err instanceof Error ? err.message.slice(0, 20) : "offer-err";
         this.removePeer(msg.from);
       }
     } else if (msg.type === "answer") {
@@ -205,7 +265,8 @@ export class WebRTCRoom {
         try {
           await peer.pc.setRemoteDescription(msg.sdp);
           await this.flushPendingIce(peer);
-        } catch {
+        } catch (err) {
+          this.lastIceNote = err instanceof Error ? err.message.slice(0, 20) : "ans-err";
           this.removePeer(msg.from);
         }
       }
@@ -232,12 +293,19 @@ export class WebRTCRoom {
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: "stun:stun.cloudflare.com:3478" },
-        { urls: "stun:stun.l.google.com:19302" },
-      ],
+      iceServers: DEFAULT_ICE_SERVERS,
+      iceCandidatePoolSize: 2,
     });
-    const entry: PeerEntry = { pc, lastSeen: Date.now(), pendingIce: [], ctrlQueue: [], bulkQueue: [], ctrlDraining: false, bulkDraining: false };
+    const entry: PeerEntry = {
+      pc,
+      lastSeen: Date.now(),
+      pendingIce: [],
+      ctrlQueue: [],
+      bulkQueue: [],
+      ctrlDraining: false,
+      bulkDraining: false,
+      restartedIce: false,
+    };
     this.peers.set(remoteId, entry);
 
     pc.onicecandidate = (e) => {
@@ -251,8 +319,29 @@ export class WebRTCRoom {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      this.lastIceNote = pc.iceConnectionState;
+      this.notifyCount();
+      if (pc.iceConnectionState === "failed" && initiator && !entry.restartedIce) {
+        entry.restartedIce = true;
+        void (async () => {
+          try {
+            const offer = await pc.createOffer({ iceRestart: true });
+            await pc.setLocalDescription(offer);
+            this.sendSignal({
+              type: "offer",
+              from: this.peerId,
+              to: remoteId,
+              nonce: this.sessionNonce,
+              sdp: offer,
+            });
+          } catch {}
+        })();
+      }
+    };
+
     pc.onconnectionstatechange = () => {
-      if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
+      if (["failed", "closed"].includes(pc.connectionState)) {
         this.removePeer(remoteId);
       }
     };
@@ -281,19 +370,22 @@ export class WebRTCRoom {
         try {
           const parsed = JSON.parse(e.data) as RoomWireMessage;
           if (parsed.kind === "ping") {
-            if (dc.readyState === "open") dc.send(JSON.stringify({ kind: "pong" }));
+            if (dc.readyState === "open") this.enqueueRaw(entry, JSON.stringify({ kind: "pong" }), false, true);
             return;
           }
           if (parsed.kind === "pong") return;
           if (parsed.kind === "peer_announce") {
-            if (parsed.peerId !== this.peerId && !this.peers.has(parsed.peerId)) {
+            if (parsed.peerId !== this.peerId) {
               this.peerRelayVia.set(parsed.peerId, remoteId);
-              void this.handleSignal({
-                type: "hello",
-                from: parsed.peerId,
-                nonce: parsed.nonce,
-                reply: false,
-              });
+              const existingTarget = this.peers.get(parsed.peerId);
+              if (!existingTarget || existingTarget.dc?.readyState !== "open") {
+                void this.handleSignal({
+                  type: "hello",
+                  from: parsed.peerId,
+                  nonce: parsed.nonce,
+                  reply: false,
+                });
+              }
             }
             return;
           }
@@ -484,10 +576,8 @@ export class WebRTCRoom {
           this.removePeer(id);
           continue;
         }
-        try {
-          entry.dc.send(JSON.stringify({ kind: "ping" }));
-        } catch {}
-      } else if (now - entry.lastSeen > 20000) {
+        this.enqueueRaw(entry, JSON.stringify({ kind: "ping" }), false, true);
+      } else if (now - entry.lastSeen > 25000) {
         this.removePeer(id);
       }
     }
@@ -496,6 +586,7 @@ export class WebRTCRoom {
   public forceReconnect() {
     if (this.destroyed) return;
     this.sessionNonce = crypto.randomUUID().slice(0, 8);
+    this.lastIceNote = "reconnecting";
     for (const id of Array.from(this.peers.keys())) {
       this.removePeer(id);
     }

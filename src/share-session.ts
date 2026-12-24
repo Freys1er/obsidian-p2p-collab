@@ -164,7 +164,11 @@ export class ShareSession {
     this.room?.forceReconnect();
   }
 
-    public getSignalStatusLabel(): string {
+    public getDiagnostics(): string {
+    return this.room?.getDiagnostics() ?? "no room";
+  }
+
+  public getSignalStatusLabel(): string {
     return this.room?.getSignalStatusLabel() ?? "WS offline";
   }
 

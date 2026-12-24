@@ -571,6 +571,7 @@ export class SharesSidebarView extends ItemView {
       session.reconnect();
       new Notice("Reconnecting peers...");
     };
+    container.createDiv({ text: session.getDiagnostics(), cls: "p2p-share-meta" });
 
     const myPubKeyId = this.plugin.settings.identity?.pubKeyId || "";
     const isActive = session.ledger.isActiveMember(myPubKeyId);

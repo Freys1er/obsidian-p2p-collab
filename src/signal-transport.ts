@@ -3,6 +3,13 @@ import { sha256Hex } from "./crypto";
 import type { SignalingConfig } from "./types";
 
 const NOSTR_EPHEMERAL_KIND = 25050;
+const BUILTIN_CF_URL = "wss://obsidian-p2p-signaling.freyster-dev.workers.dev";
+const BUILTIN_NOSTR_RELAYS = [
+  "wss://nos.lol",
+  "wss://relay.primal.net",
+  "wss://relay.damus.io",
+  "wss://relay.nostr.band",
+];
 
 export class SignalTransport {
   private cfWs: WebSocket | null = null;
@@ -14,12 +21,13 @@ export class SignalTransport {
   private nostrRetryTimers = new Map<string, number>();
   private nostrSk = generateSecretKey();
   private roomTag = "";
+  private relayList: string[] = [...BUILTIN_NOSTR_RELAYS];
 
   private seenIds: string[] = [];
   private seenSet = new Set<string>();
   private destroyed = false;
-  private hasFiredOpen = false;
   private subId = crypto.randomUUID().slice(0, 12);
+  private lastErr = "";
 
   constructor(
     private getConfig: () => SignalingConfig,
@@ -40,19 +48,25 @@ export class SignalTransport {
   }
 
   public getStatusLabel(): string {
-    const cfg = this.getConfig();
     const cfOk = this.cfState === "open";
     let nostrOk = 0;
     for (const ws of this.nostrSockets.values()) {
       if (ws.readyState === WebSocket.OPEN) nostrOk++;
     }
-    if (cfOk && nostrOk > 0) return "CF+Nostr ok";
+    if (cfOk && nostrOk > 0) return `CF+Nostr(${nostrOk})`;
     if (cfOk) return "CF ok";
-    if (nostrOk > 0) return `Nostr ok (${nostrOk})`;
-    if (cfg.mode === "cloudflare" && this.cfState === "connecting") return "CF connecting";
-    if (cfg.mode === "nostr" && this.nostrSockets.size > 0) return "Nostr connecting";
-    if (this.cfState === "connecting" || this.nostrSockets.size > 0) return "WS connecting";
-    return "WS offline";
+    if (nostrOk > 0) return `Nostr(${nostrOk}/${this.relayList.length})`;
+    if (this.cfState === "connecting" || this.nostrSockets.size > 0) return "connecting";
+    return "offline";
+  }
+
+  public getDiagnostics(): string {
+    let nostrOk = 0;
+    for (const ws of this.nostrSockets.values()) {
+      if (ws.readyState === WebSocket.OPEN) nostrOk++;
+    }
+    const base = `CF:${this.cfState} · Nostr:${nostrOk}/${this.relayList.length}`;
+    return this.lastErr ? `${base} · ${this.lastErr}` : base;
   }
 
   public isAnyOpen(): boolean {
@@ -66,16 +80,17 @@ export class SignalTransport {
   private connectAll() {
     if (this.destroyed) return;
     const cfg = this.getConfig();
-    if (cfg.mode === "auto" || cfg.mode === "cloudflare") {
-      this.connectCloudflare(cfg.cfUrl);
+    const cfUrl = cfg.cfUrl?.trim() || BUILTIN_CF_URL;
+    this.connectCloudflare(cfUrl);
+
+    const relays = new Set<string>(BUILTIN_NOSTR_RELAYS);
+    for (const r of cfg.nostrRelays || []) {
+      const clean = r.trim().replace(/\/+$/, "");
+      if (clean.startsWith("wss://") || clean.startsWith("ws://")) relays.add(clean);
     }
-    if (cfg.mode === "auto" || cfg.mode === "nostr") {
-      for (const url of cfg.nostrRelays) {
-        const clean = url.trim().replace(/\/+$/, "");
-        if (clean.startsWith("wss://") || clean.startsWith("ws://")) {
-          this.connectNostrRelay(clean);
-        }
-      }
+    this.relayList = Array.from(relays);
+    for (const url of this.relayList) {
+      this.connectNostrRelay(url);
     }
   }
 
@@ -85,20 +100,12 @@ export class SignalTransport {
       if (this.seenSet.has(mid)) return;
       this.seenSet.add(mid);
       this.seenIds.push(mid);
-      if (this.seenIds.length > 500) {
+      if (this.seenIds.length > 600) {
         const old = this.seenIds.shift()!;
         this.seenSet.delete(old);
       }
     }
     this.callbacks.onMessage(raw);
-  }
-
-  private markOpen() {
-    this.callbacks.onStateChange();
-    if (!this.hasFiredOpen) {
-      this.hasFiredOpen = true;
-    }
-    this.callbacks.onAnyOpen();
   }
 
   private connectCloudflare(baseUrl: string) {
@@ -116,6 +123,7 @@ export class SignalTransport {
       ws = new WebSocket(`${clean}/room/${encodeURIComponent(this.roomId)}`);
     } catch {
       this.cfState = "closed";
+      this.lastErr = "CF init err";
       this.scheduleCfRetry();
       this.callbacks.onStateChange();
       return;
@@ -126,7 +134,8 @@ export class SignalTransport {
       if (this.cfWs !== ws || this.destroyed) return;
       this.cfState = "open";
       this.cfFailCount = 0;
-      this.markOpen();
+      this.callbacks.onStateChange();
+      this.callbacks.onAnyOpen();
     };
 
     ws.onmessage = (e) => {
@@ -143,10 +152,11 @@ export class SignalTransport {
       this.callbacks.onStateChange();
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.cfWs !== ws) return;
       this.cfWs = null;
       this.cfState = "closed";
+      if (ev.code && ev.code !== 1000) this.lastErr = `CF:${ev.code}`;
       this.callbacks.onStateChange();
       this.scheduleCfRetry();
     };
@@ -154,17 +164,12 @@ export class SignalTransport {
 
   private scheduleCfRetry() {
     if (this.destroyed || this.cfRetryTimer !== null) return;
-    const cfg = this.getConfig();
-    if (cfg.mode === "nostr") return;
-    const steps = cfg.mode === "auto" ? [20000, 60000, 120000, 300000] : [5000, 15000, 30000, 60000];
+    const steps = [15000, 45000, 90000, 180000];
     const delay = steps[Math.min(this.cfFailCount, steps.length - 1)];
     this.cfFailCount++;
     this.cfRetryTimer = window.setTimeout(() => {
       this.cfRetryTimer = null;
-      const cur = this.getConfig();
-      if (cur.mode === "auto" || cur.mode === "cloudflare") {
-        this.connectCloudflare(cur.cfUrl);
-      }
+      this.connectCloudflare(this.getConfig().cfUrl?.trim() || BUILTIN_CF_URL);
     }, delay);
   }
 
@@ -196,7 +201,8 @@ export class SignalTransport {
           ])
         );
       } catch {}
-      this.markOpen();
+      this.callbacks.onStateChange();
+      this.callbacks.onAnyOpen();
     };
 
     ws.onmessage = (e) => {
@@ -228,14 +234,9 @@ export class SignalTransport {
 
   private scheduleNostrRetry(relayUrl: string) {
     if (this.destroyed || this.nostrRetryTimers.has(relayUrl)) return;
-    const cfg = this.getConfig();
-    if (cfg.mode === "cloudflare") return;
     const t = window.setTimeout(() => {
       this.nostrRetryTimers.delete(relayUrl);
-      const cur = this.getConfig();
-      if (cur.mode === "auto" || cur.mode === "nostr") {
-        this.connectNostrRelay(relayUrl);
-      }
+      this.connectNostrRelay(relayUrl);
     }, 8000);
     this.nostrRetryTimers.set(relayUrl, t);
   }
@@ -245,14 +246,12 @@ export class SignalTransport {
     const tagged = { ...payload, _mid: crypto.randomUUID().slice(0, 12) };
     const json = JSON.stringify(tagged);
 
-    // Send on Cloudflare if open
     if (this.cfWs?.readyState === WebSocket.OPEN) {
       try {
         this.cfWs.send(json);
       } catch {}
     }
 
-    // Send on any open Nostr relays
     if (this.roomTag) {
       let nostrFrame: string | null = null;
       for (const ws of this.nostrSockets.values()) {
@@ -279,6 +278,8 @@ export class SignalTransport {
 
   public reconnectNow() {
     if (this.destroyed) return;
+    this.cfFailCount = 0;
+    this.lastErr = "";
     this.closeSockets();
     this.connectAll();
   }

@@ -172,12 +172,14 @@ export default class P2PCollabPlugin extends Plugin {
 
   public getSignalingConfig(): SignalingConfig {
     return {
-      mode: this.settings.signalingMode || "auto",
-      cfUrl: this.settings.signalingUrl,
-      nostrRelays: (this.settings.nostrRelays || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      mode: "auto",
+      cfUrl: "wss://obsidian-p2p-signaling.freyster-dev.workers.dev",
+      nostrRelays: [
+        "wss://nos.lol",
+        "wss://relay.primal.net",
+        "wss://relay.damus.io",
+        "wss://relay.nostr.band",
+      ],
     };
   }
 
