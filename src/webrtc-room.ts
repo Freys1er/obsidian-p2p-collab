@@ -86,26 +86,69 @@ interface PeerEntry {
   restartedIce: boolean;
 }
 
-const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.cloudflare.com:3478" },
-  { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:openrelay.metered.ca:80" },
-  {
-    urls: "turn:openrelay.metered.ca:80",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
+const FALLBACK_STUN_SERVERS: RTCIceServer[] = [
+  { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] },
+  { urls: ["stun:stun.l.google.com:19302"] },
 ];
+
+const DEFAULT_TURN_ENDPOINT =
+  "https://obsidian-p2p-signaling.freyster-dev.workers.dev/turn-credentials";
+
+let cachedIceServers: RTCIceServer[] | null = null;
+let cachedIceExpiresAt = 0;
+let cachedHasTurn = false;
+let iceFetchInFlight: Promise<RTCIceServer[]> | null = null;
+
+function iceListHasTurn(servers: RTCIceServer[]): boolean {
+  return servers.some((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.some((u) => u.startsWith("turn:") || u.startsWith("turns:"));
+  });
+}
+
+async function fetchIceServers(cfWsUrl?: string): Promise<RTCIceServer[]> {
+  if (cachedIceServers && Date.now() < cachedIceExpiresAt) {
+    return cachedIceServers;
+  }
+  if (iceFetchInFlight) return iceFetchInFlight;
+
+  const endpoint = cfWsUrl
+    ? `${cfWsUrl.replace(/^ws(s?):\/\//, "http$1://").replace(/\/+$/, "")}/turn-credentials`
+    : DEFAULT_TURN_ENDPOINT;
+
+  iceFetchInFlight = (async () => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(endpoint, { signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as { iceServers?: RTCIceServer[] | RTCIceServer };
+      const rawList = Array.isArray(json.iceServers)
+        ? json.iceServers
+        : json.iceServers
+        ? [json.iceServers]
+        : [];
+      if (rawList.length > 0) {
+        const merged = [...rawList, ...FALLBACK_STUN_SERVERS];
+        cachedIceServers = merged;
+        cachedHasTurn = iceListHasTurn(rawList);
+        cachedIceExpiresAt = Date.now() + (cachedHasTurn ? 12 * 3600 * 1000 : 5 * 60 * 1000);
+        return merged;
+      }
+    } catch {
+      // Fall back to STUN
+    } finally {
+      window.clearTimeout(timer);
+      iceFetchInFlight = null;
+    }
+    cachedIceServers = FALLBACK_STUN_SERVERS;
+    cachedHasTurn = false;
+    cachedIceExpiresAt = Date.now() + 60 * 1000;
+    return FALLBACK_STUN_SERVERS;
+  })();
+
+  return iceFetchInFlight;
+}
 
 export class WebRTCRoom {
   public readonly peerId = crypto.randomUUID();
@@ -118,9 +161,11 @@ export class WebRTCRoom {
   private destroyed = false;
   private heartbeatTimer: number | null = null;
   private lastIceNote = "";
+  private iceServers: RTCIceServer[] = cachedIceServers ?? FALLBACK_STUN_SERVERS;
+  private iceReady: Promise<RTCIceServer[]>;
 
   constructor(
-    getSignalConfig: () => SignalingConfig,
+    private getSignalConfig: () => SignalingConfig,
     roomId: string,
     private _identity: StoredIdentity,
     private callbacks: {
@@ -129,6 +174,12 @@ export class WebRTCRoom {
       onPeersChanged: (count: number) => void;
     }
   ) {
+    this.iceReady = fetchIceServers(getSignalConfig().cfUrl).then((servers) => {
+      this.iceServers = servers;
+      this.notifyCount();
+      return servers;
+    });
+
     this.signal = new SignalTransport(getSignalConfig, roomId, {
       onAnyOpen: () => {
         this.sendSignal({
@@ -149,6 +200,8 @@ export class WebRTCRoom {
     this.heartbeatTimer = window.setInterval(() => this.runHeartbeat(), 5000);
     document.addEventListener("visibilitychange", this.onWake);
     window.addEventListener("online", this.onWake);
+    const navConn = (navigator as unknown as { connection?: EventTarget }).connection;
+    navConn?.addEventListener?.("change", this.onWake);
   }
 
   public getSignalStatusLabel(): string {
@@ -163,7 +216,8 @@ export class WebRTCRoom {
         : this.lastIceNote
         ? `ICE:${this.lastIceNote}`
         : "ICE:idle";
-    return `${this.signal.getDiagnostics()} · ${iceText}`;
+    const turnTag = cachedHasTurn ? "TURN:ok" : "TURN:stun";
+    return `${this.signal.getDiagnostics()} · ${turnTag} · ${iceText}`;
   }
 
   private markSeenSig(sigId?: string): boolean {
@@ -289,11 +343,14 @@ export class WebRTCRoom {
   }
 
   private async createPeer(remoteId: string, initiator: boolean): Promise<PeerEntry> {
+    if (!cachedIceServers) {
+      this.iceServers = await this.iceReady;
+    }
     const existing = this.peers.get(remoteId);
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: DEFAULT_ICE_SERVERS,
+      iceServers: this.iceServers,
       iceCandidatePoolSize: 2,
     });
     const entry: PeerEntry = {
@@ -585,6 +642,12 @@ export class WebRTCRoom {
 
   public forceReconnect() {
     if (this.destroyed) return;
+    cachedIceExpiresAt = 0;
+    this.iceReady = fetchIceServers(this.getSignalConfig().cfUrl).then((servers) => {
+      this.iceServers = servers;
+      this.notifyCount();
+      return servers;
+    });
     this.sessionNonce = crypto.randomUUID().slice(0, 8);
     this.lastIceNote = "reconnecting";
     for (const id of Array.from(this.peers.keys())) {
@@ -602,6 +665,8 @@ export class WebRTCRoom {
     }
     document.removeEventListener("visibilitychange", this.onWake);
     window.removeEventListener("online", this.onWake);
+    const navConn = (navigator as unknown as { connection?: EventTarget }).connection;
+    navConn?.removeEventListener?.("change", this.onWake);
     for (const id of Array.from(this.peers.keys())) {
       this.removePeer(id);
     }
