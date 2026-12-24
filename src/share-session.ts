@@ -122,6 +122,8 @@ export class ShareSession {
   private blobReqSentAt = new Map<string, number>();
   private blobWatchdog: number | null = null;
   private lastManifestBump = new Map<string, number>();
+  private seenDocSigs = new Set<string>();
+  private seenDocSigOrder: string[] = [];
   private activeCrdtSends = 0;
   private lastSyncedBlobSize = new Map<string, number>();
   private reconciling = false;
@@ -839,6 +841,29 @@ export class ShareSession {
     return null;
   }
 
+    private markSeenSig(sig: string): boolean {
+    if (this.seenDocSigs.has(sig)) return false;
+    this.seenDocSigs.add(sig);
+    this.seenDocSigOrder.push(sig);
+    if (this.seenDocSigOrder.length > 1000) {
+      const old = this.seenDocSigOrder.shift()!;
+      this.seenDocSigs.delete(old);
+    }
+    return true;
+  }
+
+  private forwardToOtherPeers(excludePeerId: string, msg: RoomWireMessage, relPath?: string) {
+    if (!this.room) return;
+    for (const pid of this.room.getOpenPeerIds()) {
+      if (pid === excludePeerId) continue;
+      if (relPath && relPath !== "Manifest") {
+        const pk = this.room.getPeerPubKeyId(pid);
+        if (pk && this.ledger.getEffectivePathPermission(pk, relPath) === "none") continue;
+      }
+      this.room.sendTo(pid, msg);
+    }
+  }
+
   private async handleWireMessage(remotePeerId: string, msg: RoomWireMessage) {
     if (msg.kind === "peer_intro") return;
 
@@ -902,7 +927,9 @@ export class ShareSession {
         msg.ivB64,
         msg.ciphertextB64,
         msg.authorPubKeyId,
-        msg.sig
+        msg.sig,
+        undefined,
+        msg.hop ?? 0
       );
       return;
     }
@@ -1072,6 +1099,10 @@ export class ShareSession {
           const full: RemoteMousePayload = { ...parsed, senderId: msg.fromPubKeyId };
           for (const cb of listeners) cb(full);
         }
+        if ((msg.hop ?? 0) < 1) {
+          const rel = this.findRelPathByDocId(msg.docId);
+          this.forwardToOtherPeers(remotePeerId, { ...msg, hop: (msg.hop ?? 0) + 1 }, rel ?? undefined);
+        }
       } catch {}
       return;
     }
@@ -1083,6 +1114,10 @@ export class ShareSession {
       try {
         const update = await decryptBytes(keyRaw, msg.ivB64, msg.ciphertextB64);
         awarenessProtocol.applyAwarenessUpdate(entry.awareness, update, "remote");
+        if ((msg.hop ?? 0) < 1) {
+          const rel = this.findRelPathByDocId(msg.docId);
+          this.forwardToOtherPeers(remotePeerId, { ...msg, hop: (msg.hop ?? 0) + 1 }, rel ?? undefined);
+        }
       } catch {}
     }
   }
@@ -1098,7 +1133,8 @@ export class ShareSession {
     ciphertextB64: string,
     authorPubKeyId: string,
     sig: string,
-    existingTransferId?: string
+    existingTransferId?: string,
+    hop = 0
   ) {
     const actualRel = docId === META_DOC_ID ? "Manifest" : this.findRelPathByDocId(docId) ?? relPath;
     if (docId === META_DOC_ID) {
@@ -1113,7 +1149,28 @@ export class ShareSession {
     if (!signingJwk || !keyRaw) return;
 
     const sigPayload = `${docId}:${scopePath}:${epoch}:${ivB64}:${ciphertextB64}`;
+    if (!this.markSeenSig(sig)) return;
     if (!(await verifyText(signingJwk, sig, sigPayload))) return;
+
+    if (!existingTransferId && hop < 1) {
+      this.forwardToOtherPeers(
+        _remotePeerId,
+        {
+          kind: "doc_update",
+          docId,
+          relPath: actualRel,
+          scopePath,
+          rawBytes,
+          epoch,
+          ivB64,
+          ciphertextB64,
+          authorPubKeyId,
+          sig,
+          hop: hop + 1,
+        },
+        actualRel
+      );
+    }
 
     try {
       const update = await decryptBytes(keyRaw, ivB64, ciphertextB64);

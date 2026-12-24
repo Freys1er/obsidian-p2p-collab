@@ -11,6 +11,8 @@ export type RoomWireMessage =
   | { kind: "peer_intro"; pubKeyId: string; name: string }
   | { kind: "ping" }
   | { kind: "pong" }
+  | { kind: "peer_announce"; peerId: string; nonce?: string }
+  | { kind: "relay_signal"; from: string; to: string; payload: SignalPayload }
   | { kind: "ledger_ops"; ops: LedgerOp[] }
   | { kind: "doc_sync_req"; docId: string; svB64: string }
   | {
@@ -24,6 +26,7 @@ export type RoomWireMessage =
       ciphertextB64: string;
       authorPubKeyId: string;
       sig: string;
+      hop?: number;
     }
   | {
       kind: "doc_chunk";
@@ -56,7 +59,7 @@ export type RoomWireMessage =
       authorPubKeyId: string;
       sig: string;
     }
-  | { kind: "awareness"; docId: string; scopePath: string; ivB64: string; ciphertextB64: string }
+  | { kind: "awareness"; docId: string; scopePath: string; ivB64: string; ciphertextB64: string; hop?: number }
   | {
       kind: "mouse";
       docId: string;
@@ -64,6 +67,7 @@ export type RoomWireMessage =
       ivB64: string;
       ciphertextB64: string;
       fromPubKeyId: string;
+      hop?: number;
     };
 
 interface PeerEntry {
@@ -86,6 +90,7 @@ export class WebRTCRoom {
   private sessionNonce = crypto.randomUUID().slice(0, 8);
   private signal: SignalTransport;
   private peers = new Map<string, PeerEntry>();
+  private peerRelayVia = new Map<string, string>();
   private destroyed = false;
   private heartbeatTimer: number | null = null;
 
@@ -127,6 +132,17 @@ export class WebRTCRoom {
 
   private sendSignal(payload: SignalPayload) {
     this.signal.send(payload as unknown as Record<string, unknown>);
+    if ("to" in payload) {
+      const via = this.peerRelayVia.get(payload.to);
+      if (via && this.peers.get(via)?.dc?.readyState === "open") {
+        this.sendTo(via, {
+          kind: "relay_signal",
+          from: this.peerId,
+          to: payload.to,
+          payload,
+        });
+      }
+    }
   }
 
   private async handleSignal(msg: SignalPayload) {
@@ -249,6 +265,12 @@ export class WebRTCRoom {
         entry.lastSeen = Date.now();
         if (!isBulk) {
           this.notifyCount();
+          for (const [otherId, otherEntry] of this.peers.entries()) {
+            if (otherId !== remoteId && otherEntry.dc?.readyState === "open") {
+              this.sendTo(remoteId, { kind: "peer_announce", peerId: otherId, nonce: otherEntry.nonce });
+              this.sendTo(otherId, { kind: "peer_announce", peerId: remoteId, nonce: entry.nonce });
+            }
+          }
           this.callbacks.onPeerOpen(remoteId, dc);
         }
       };
@@ -263,6 +285,27 @@ export class WebRTCRoom {
             return;
           }
           if (parsed.kind === "pong") return;
+          if (parsed.kind === "peer_announce") {
+            if (parsed.peerId !== this.peerId && !this.peers.has(parsed.peerId)) {
+              this.peerRelayVia.set(parsed.peerId, remoteId);
+              void this.handleSignal({
+                type: "hello",
+                from: parsed.peerId,
+                nonce: parsed.nonce,
+                reply: false,
+              });
+            }
+            return;
+          }
+          if (parsed.kind === "relay_signal") {
+            if (parsed.to === this.peerId) {
+              this.peerRelayVia.set(parsed.from, remoteId);
+              void this.handleSignal(parsed.payload);
+            } else if (this.peers.get(parsed.to)?.dc?.readyState === "open") {
+              this.sendTo(parsed.to, parsed);
+            }
+            return;
+          }
           if (parsed.kind === "peer_intro") {
             entry.pubKeyId = parsed.pubKeyId;
             entry.name = parsed.name;
@@ -406,6 +449,10 @@ export class WebRTCRoom {
     entry.dc?.close();
     entry.pc.close();
     this.peers.delete(remoteId);
+    this.peerRelayVia.delete(remoteId);
+    for (const [k, v] of this.peerRelayVia.entries()) {
+      if (v === remoteId) this.peerRelayVia.delete(k);
+    }
     this.notifyCount();
   }
 
